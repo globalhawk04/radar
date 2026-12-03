@@ -351,6 +351,34 @@ def parse_ip_addr_json(raw_json: str) -> List[Dict[str, Any]]:
     return interfaces
 
 
+def detect_current_ssid(iface: str = "") -> str:
+    """Best-effort current Wi-Fi SSID for `iface` (or any active Wi-Fi link).
+
+    Returns '' on wired connections, unknown interfaces, or when neither
+    `iw` nor `iwgetid` is installed — never raises.
+    """
+    iw_bin = shutil.which("iw")
+    if iw_bin and iface:
+        try:
+            r = subprocess.run([iw_bin, "dev", iface, "link"], capture_output=True, text=True, timeout=2, check=False)
+            if r.returncode == 0:
+                m = re.search(r"^\s*SSID:\s*(.+)$", r.stdout, re.MULTILINE)
+                if m:
+                    return m.group(1).strip()[:64]
+        except Exception:
+            pass
+    iwgetid_bin = shutil.which("iwgetid")
+    if iwgetid_bin:
+        try:
+            args = [iwgetid_bin, "-r"] + ([iface] if iface else [])
+            r = subprocess.run(args, capture_output=True, text=True, timeout=2, check=False)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()[:64]
+        except Exception:
+            pass
+    return ""
+
+
 def collect_host_network_context() -> Dict[str, Any]:
     """Collect default gateways, active host interfaces, and hostname."""
     ip_bin = shutil.which("ip")
@@ -823,6 +851,7 @@ def build_network_topology(
                 "mac": gw_neigh.get("mac", ""),
                 "vendor": gw_neigh.get("vendor") or gw_scan.get("vendor") or "",
                 "iface": gw.get("iface", ""),
+                "ssid": detect_current_ssid(gw.get("iface", "")),
                 "state": gw_neigh.get("state") or "GATEWAY",
                 "first_seen": gw_neigh.get("first_seen"),
                 "last_seen": gw_neigh.get("last_seen"),

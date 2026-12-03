@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from backend.collectors.docker_col import collect_docker_overview, get_container_logs
 from backend.collectors.fingerprint import build_device_profile, fetch_ssdp_device_info, probe_service_banners
+from backend.collectors.geocache import lookup_public_ip_location, normalize_mac
 from backend.collectors.oss_tools import get_oss_tools_status, parse_suricata_eve_line, run_passive_capture, run_trivy_scan
 from backend.collectors.network import (
     collect_journal_logs,
@@ -241,6 +242,19 @@ class LanDeviceMetaIn(BaseModel):
     trusted: Optional[bool] = None
     label: Optional[str] = Field(default=None, max_length=80)
     device_type: Optional[str] = Field(default=None, max_length=32)
+
+
+class RouterGeoLocateIn(BaseModel):
+    mac: str = Field(..., max_length=32)
+    ssid: Optional[str] = Field(default="", max_length=64)
+
+
+class RouterGeoSaveIn(BaseModel):
+    mac: str = Field(..., max_length=32)
+    ssid: Optional[str] = Field(default="", max_length=64)
+    label: Optional[str] = Field(default=None, max_length=80)
+    lat: Optional[float] = Field(default=None, ge=-90, le=90)
+    lon: Optional[float] = Field(default=None, ge=-180, le=180)
 
 
 class FullScanIn(BaseModel):
@@ -753,6 +767,64 @@ async def update_lan_device_meta(body: LanDeviceMetaIn):
     if not updated:
         raise HTTPException(status_code=404, detail="LAN device not found")
     return {"ok": True, "device": updated}
+
+
+@app.get("/api/network/geocache", dependencies=[Depends(require_auth)])
+async def list_router_geocache():
+    return {"routers": storage.list_router_locations()}
+
+
+@app.post("/api/network/geocache/locate", dependencies=[Depends(require_auth)])
+async def locate_router(body: RouterGeoLocateIn):
+    """Return this router's cached location, or make one one-time public-IP
+    geolocation lookup if it has never been seen before."""
+    mac = normalize_mac(body.mac)
+    if not mac:
+        raise HTTPException(status_code=400, detail="mac is required")
+
+    cached = storage.get_router_location(mac)
+    if cached:
+        # Already known — just refresh last_seen/ssid, no new external call.
+        return {"ok": True, "router": storage.upsert_router_location(mac, ssid=body.ssid or "", source=cached["source"]), "looked_up": False}
+
+    if not settings.geocache_auto_lookup:
+        row = storage.upsert_router_location(mac, ssid=body.ssid or "", source="unresolved")
+        return {"ok": True, "router": row, "looked_up": False, "note": "Auto geolocation is disabled (RADAR_GEOCACHE_AUTO=0); set a location manually."}
+
+    geo = await lookup_public_ip_location()
+    if not geo:
+        row = storage.upsert_router_location(mac, ssid=body.ssid or "", source="unresolved")
+        return {"ok": True, "router": row, "looked_up": True, "note": "Geolocation lookup failed (offline or rate-limited); set a location manually."}
+
+    label = ", ".join(p for p in (geo.get("city", ""), geo.get("region", "")) if p) or None
+    row = storage.upsert_router_location(
+        mac,
+        ssid=body.ssid or "",
+        lat=geo["lat"],
+        lon=geo["lon"],
+        city=geo.get("city", ""),
+        region=geo.get("region", ""),
+        country=geo.get("country", ""),
+        label=label,
+        source="auto",
+    )
+    return {"ok": True, "router": row, "looked_up": True}
+
+
+@app.post("/api/network/geocache/save", dependencies=[Depends(require_auth)])
+async def save_router_geocache(body: RouterGeoSaveIn):
+    """Manually set or correct a router's cached location."""
+    mac = normalize_mac(body.mac)
+    if not mac:
+        raise HTTPException(status_code=400, detail="mac is required")
+    row = storage.upsert_router_location(mac, ssid=body.ssid or "", label=body.label, lat=body.lat, lon=body.lon, source="manual")
+    return {"ok": True, "router": row}
+
+
+@app.delete("/api/network/geocache/{mac}", dependencies=[Depends(require_auth)])
+async def delete_router_geocache(mac: str):
+    deleted = storage.delete_router_location(normalize_mac(mac))
+    return {"ok": True, "deleted": deleted}
 
 
 # --- Phase 2: Website Sensor Ingestion & Threat Scoring ---

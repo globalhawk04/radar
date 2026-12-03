@@ -404,6 +404,79 @@ def test_topology_oui_route_nmap_and_graph(tmp_path: Path, monkeypatch: pytest.M
     assert ips["10.246.244.61"] == "tv"
 
 
+def test_router_geocache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from backend.collectors.geocache import normalize_mac
+
+    assert normalize_mac(" AA:BB:CC:DD:EE:FF ") == "aa:bb:cc:dd:ee:ff"
+    assert normalize_mac("") == ""
+
+    st = RadarStorage(tmp_path / "geocache.db")
+
+    # Direct storage round-trip: a blank/None field on a later upsert must
+    # never clobber a value that's already cached.
+    row = st.upsert_router_location("aa:bb:cc:dd:ee:ff", lat=40.1, lon=-74.2, city="Testville", source="auto")
+    assert row["lat"] == 40.1 and row["city"] == "Testville" and row["source"] == "auto"
+    row2 = st.upsert_router_location("aa:bb:cc:dd:ee:ff", label="Home", source="manual")
+    assert row2["label"] == "Home" and row2["lat"] == 40.1 and row2["source"] == "manual"
+    assert st.get_router_location("aa:bb:cc:dd:ee:ff")["city"] == "Testville"
+    assert len(st.list_router_locations()) == 1
+    assert st.delete_router_location("aa:bb:cc:dd:ee:ff") is True
+    assert st.get_router_location("aa:bb:cc:dd:ee:ff") is None
+
+    import backend.app as radar_app
+
+    monkeypatch.setattr(radar_app, "storage", st)
+
+    async def fake_geo_hit(timeout: float = 4.0):
+        return {"lat": 40.0, "lon": -74.0, "city": "Testville", "region": "NY", "country": "US", "public_ip": "198.51.100.5", "provider": "test"}
+
+    monkeypatch.setattr(radar_app, "lookup_public_ip_location", fake_geo_hit)
+
+    client = TestClient(radar_app.app, client=("127.0.0.1", 50000))
+    hdr = {"X-Radar-Token": settings.api_token}
+
+    # First sighting of this MAC: one lookup happens, result is cached.
+    loc_resp = client.post("/api/network/geocache/locate", headers=hdr, json={"mac": "AA:BB:CC:DD:EE:01", "ssid": "HomeNet"})
+    assert loc_resp.status_code == 200
+    loc_json = loc_resp.json()
+    assert loc_json["looked_up"] is True
+    assert loc_json["router"]["city"] == "Testville"
+    assert loc_json["router"]["source"] == "auto"
+
+    # Second sighting of the SAME MAC must not trigger another lookup.
+    monkeypatch.setattr(radar_app, "lookup_public_ip_location", lambda timeout=4.0: (_ for _ in ()).throw(AssertionError("should not re-lookup a cached MAC")))
+    loc_resp2 = client.post("/api/network/geocache/locate", headers=hdr, json={"mac": "aa:bb:cc:dd:ee:01"})
+    assert loc_resp2.status_code == 200
+    assert loc_resp2.json()["looked_up"] is False
+    assert loc_resp2.json()["router"]["city"] == "Testville"
+
+    list_resp = client.get("/api/network/geocache", headers=hdr)
+    assert any(r["mac"] == "aa:bb:cc:dd:ee:01" for r in list_resp.json()["routers"])
+
+    save_resp = client.post(
+        "/api/network/geocache/save",
+        headers=hdr,
+        json={"mac": "AA:BB:CC:DD:EE:01", "label": "Home", "lat": 41.5, "lon": -73.5},
+    )
+    assert save_resp.status_code == 200
+    saved = save_resp.json()["router"]
+    assert saved["label"] == "Home" and saved["source"] == "manual" and saved["lat"] == 41.5
+    assert saved["city"] == "Testville"  # untouched by the manual save
+
+    del_resp = client.delete("/api/network/geocache/aa:bb:cc:dd:ee:01", headers=hdr)
+    assert del_resp.status_code == 200
+    assert del_resp.json()["deleted"] is True
+
+    # A lookup that fails (offline / rate-limited) degrades to "unresolved", not an error.
+    async def fake_geo_miss(timeout: float = 4.0):
+        return None
+
+    monkeypatch.setattr(radar_app, "lookup_public_ip_location", fake_geo_miss)
+    miss_resp = client.post("/api/network/geocache/locate", headers=hdr, json={"mac": "11:22:33:44:55:66"})
+    assert miss_resp.status_code == 200
+    assert miss_resp.json()["router"]["source"] == "unresolved"
+
+
 def test_passive_lan_reconciliation_and_oui_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # Ping XML parser captures L3-only hosts even without MAC
     ping_xml = """<?xml version="1.0"?>

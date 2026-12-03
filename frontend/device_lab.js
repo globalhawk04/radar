@@ -18,6 +18,8 @@ const lab = {
   protoByPort: null,
   lastNodeId: null,
   openTs: {}, // ip -> _ts of the result that should be expanded
+  geocache: {}, // mac -> router_location row, or null once confirmed absent
+  geocacheLoaded: false,
 };
 
 const LAB_NOISE_CLS = { "very low": "badge-green", low: "badge-green", medium: "badge-amber", high: "badge-red" };
@@ -69,6 +71,18 @@ async function labLoadHistory(ip) {
     const runs = (res.runs || []).map((r) => ({ ...r.result, _ts: r.ts }));
     const existing = lab.results[ip] || [];
     lab.results[ip] = [...existing, ...runs.filter((r) => !existing.some((x) => x._ts === r._ts))];
+    lab.version++;
+    if (state.latest?.topology) renderNodeInspector(state.latest.topology, true);
+  } catch {}
+}
+
+async function labLoadGeocache(force = false) {
+  if (lab.geocacheLoaded && !force) return;
+  lab.geocacheLoaded = true;
+  try {
+    const res = await apiFetch("/api/network/geocache");
+    lab.geocache = {};
+    (res.routers || []).forEach((r) => { lab.geocache[r.mac] = r; });
     lab.version++;
     if (state.latest?.topology) renderNodeInspector(state.latest.topology, true);
   } catch {}
@@ -322,6 +336,7 @@ function renderNodeInspector(topology, force = false) {
   const ip = node.ip;
   const scannable = labIsScannableIp(ip);
   if (scannable) labLoadHistory(ip);
+  if (node.role === "gateway" && node.mac) labLoadGeocache();
 
   const nav = labNavList(topology);
   const navIdx = nav.findIndex((n) => n.id === node.id);
@@ -417,6 +432,37 @@ function renderNodeInspector(topology, force = false) {
        </div>`
     : "";
 
+  let routerGeoHtml = "";
+  if (node.role === "gateway" && node.mac) {
+    const geo = lab.geocache[node.mac];
+    const srcBadge = { auto: "badge-green", manual: "badge-cyan", unresolved: "badge-amber" };
+    const placeStr = geo ? [geo.city, geo.region, geo.country].filter(Boolean).join(", ") : "";
+    const coordStr = geo && geo.lat != null && geo.lon != null ? `${Number(geo.lat).toFixed(4)}, ${Number(geo.lon).toFixed(4)}` : "";
+    const mapLink = coordStr
+      ? ` &middot; <a href="https://www.openstreetmap.org/?mlat=${geo.lat}&mlon=${geo.lon}#map=15/${geo.lat}/${geo.lon}" target="_blank" rel="noopener">map</a>`
+      : "";
+    const known = geo && (geo.label || placeStr || coordStr);
+    routerGeoHtml = `<div class="lab-card">
+        <div class="card-label">📍 Router Location${geo ? ` <span class="badge ${srcBadge[geo.source] || "badge-amber"}">${escapeHtml(geo.source || "unresolved")}</span>` : ""}${node.ssid ? ` <span class="muted">· Wi-Fi: ${escapeHtml(node.ssid)}</span>` : ""}</div>
+        ${known
+          ? `<div><b>${escapeHtml(geo.label || placeStr || "Unnamed location")}</b></div>
+             ${placeStr && geo.label ? `<div class="muted">${escapeHtml(placeStr)}</div>` : ""}
+             ${coordStr ? `<div class="muted">${coordStr}${mapLink}</div>` : ""}`
+          : `<div class="muted">Not geo-tagged yet. RADAR can suggest an approximate city from a one-time public-IP lookup, or you can pin it exactly yourself.</div>`}
+        <div class="row-gap" style="margin-top:0.35rem;">
+          ${!geo || !known ? `<button class="btn btn-sm btn-cyan" id="btn-locate-geo">Locate this router</button>` : ""}
+          <button class="btn btn-sm" id="btn-edit-geo">${known ? "Edit" : "Set manually"}</button>
+          ${known ? `<button class="btn btn-sm btn-red" id="btn-forget-geo">Forget</button>` : ""}
+        </div>
+        <div id="geo-edit-box" class="row-gap" style="display:none;margin-top:0.4rem;">
+          <input type="text" id="inp-geo-label" class="input-sm" style="flex:1;min-width:95px;" placeholder="Label (e.g. Home, Office)" value="${escapeHtml(geo?.label || "")}" />
+          <input type="text" id="inp-geo-lat" class="input-sm" style="width:72px;" placeholder="lat" value="${geo?.lat ?? ""}" />
+          <input type="text" id="inp-geo-lon" class="input-sm" style="width:72px;" placeholder="lon" value="${geo?.lon ?? ""}" />
+          <button class="btn btn-sm btn-cyan" id="btn-save-geo">Save</button>
+        </div>
+      </div>`;
+  }
+
   let knownPortsHtml = "";
   if (node.role === "app_egress") {
     const peers = node.peers || [];
@@ -476,6 +522,7 @@ function renderNodeInspector(topology, force = false) {
     <div class="topo-kv">${kvRows.map(([k, v]) => `<div class="k">${k}</div><div>${v}</div>`).join("")}</div>
     <div class="row-gap">${profileBtn}${rdapBtnHtml}${containBtnHtml}</div>
     ${lanMetaHtml}
+    ${routerGeoHtml}
     ${knownPortsHtml}
     ${scanLabHtml}
   `;
@@ -491,6 +538,42 @@ function renderNodeInspector(topology, force = false) {
         body: JSON.stringify({ ip: node.ip, mac: node.mac, trusted: !node.trusted, label, device_type: deviceType }),
       });
       await refreshAll();
+    });
+  }
+
+  if (routerGeoHtml) {
+    document.getElementById("btn-edit-geo")?.addEventListener("click", () => {
+      const b = document.getElementById("geo-edit-box");
+      b.style.display = b.style.display === "none" ? "flex" : "none";
+    });
+    document.getElementById("btn-locate-geo")?.addEventListener("click", async () => {
+      await apiFetch("/api/network/geocache/locate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mac: node.mac, ssid: node.ssid || "" }),
+      });
+      await labLoadGeocache(true);
+    });
+    document.getElementById("btn-save-geo")?.addEventListener("click", async () => {
+      const label = document.getElementById("inp-geo-label").value.trim();
+      const latVal = parseFloat(document.getElementById("inp-geo-lat").value);
+      const lonVal = parseFloat(document.getElementById("inp-geo-lon").value);
+      await apiFetch("/api/network/geocache/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mac: node.mac,
+          ssid: node.ssid || "",
+          label: label || null,
+          lat: Number.isNaN(latVal) ? null : latVal,
+          lon: Number.isNaN(lonVal) ? null : lonVal,
+        }),
+      });
+      await labLoadGeocache(true);
+    });
+    document.getElementById("btn-forget-geo")?.addEventListener("click", async () => {
+      await apiFetch(`/api/network/geocache/${encodeURIComponent(node.mac)}`, { method: "DELETE" });
+      await labLoadGeocache(true);
     });
   }
 }

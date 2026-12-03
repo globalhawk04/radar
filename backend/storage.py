@@ -153,6 +153,21 @@ class RadarStorage:
                     value_json TEXT NOT NULL,
                     updated_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS router_locations (
+                    mac TEXT PRIMARY KEY,
+                    ssid TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT '',
+                    lat REAL,
+                    lon REAL,
+                    city TEXT NOT NULL DEFAULT '',
+                    region TEXT NOT NULL DEFAULT '',
+                    country TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'auto',
+                    first_seen REAL NOT NULL,
+                    last_seen REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
             # Safe migrations for pre-existing databases
@@ -775,6 +790,72 @@ class RadarStorage:
             )
             updated = conn.execute("SELECT * FROM lan_devices WHERE ip = ? AND mac = ?", (ip, mac)).fetchone()
             return dict(updated) if updated else None
+
+    def get_router_location(self, mac: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM router_locations WHERE mac = ?", (mac,)).fetchone()
+            return dict(row) if row else None
+
+    def list_router_locations(self) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM router_locations ORDER BY last_seen DESC").fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_router_location(self, mac: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM router_locations WHERE mac = ?", (mac,))
+            return cur.rowcount > 0
+
+    def upsert_router_location(
+        self,
+        mac: str,
+        *,
+        ssid: str = "",
+        label: Optional[str] = None,
+        lat: Optional[float] = None,
+        lon: Optional[float] = None,
+        city: str = "",
+        region: str = "",
+        country: str = "",
+        source: str = "auto",
+    ) -> Dict[str, Any]:
+        """Insert or merge a router's cached location. Blank/None fields never clobber
+        an existing value — only a non-empty incoming field overwrites."""
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO router_locations(
+                    mac, ssid, label, lat, lon, city, region, country, source,
+                    first_seen, last_seen, updated_at
+                ) VALUES (:mac, :ssid, COALESCE(:label, ''), :lat, :lon, :city, :region, :country, :source, :now, :now, :now)
+                ON CONFLICT(mac) DO UPDATE SET
+                    ssid = CASE WHEN :ssid != '' THEN :ssid ELSE router_locations.ssid END,
+                    label = CASE WHEN :label IS NOT NULL AND :label != '' THEN :label ELSE router_locations.label END,
+                    lat = COALESCE(:lat, router_locations.lat),
+                    lon = COALESCE(:lon, router_locations.lon),
+                    city = CASE WHEN :city != '' THEN :city ELSE router_locations.city END,
+                    region = CASE WHEN :region != '' THEN :region ELSE router_locations.region END,
+                    country = CASE WHEN :country != '' THEN :country ELSE router_locations.country END,
+                    source = :source,
+                    last_seen = :now,
+                    updated_at = :now
+                """,
+                {
+                    "mac": mac,
+                    "ssid": (ssid or "")[:64],
+                    "label": (label[:80] if label else label),
+                    "lat": lat,
+                    "lon": lon,
+                    "city": city[:80],
+                    "region": region[:80],
+                    "country": country[:80],
+                    "source": source[:16],
+                    "now": now,
+                },
+            )
+            row = conn.execute("SELECT * FROM router_locations WHERE mac = ?", (mac,)).fetchone()
+            return dict(row)
 
     def save_host_scan(
         self,

@@ -86,6 +86,11 @@ class Settings:
         self.webhook_url: str = os.environ.get("RADAR_WEBHOOK_URL", "").strip()
         self.router_lease_source: str = os.environ.get("RADAR_ROUTER_LEASE_SOURCE", "").strip()
 
+        # Router geo-cache: one-time public-IP geolocation lookup per newly-seen
+        # gateway MAC, to suggest an approximate location the operator can edit
+        # or replace. Set to 0 to go fully offline/manual (see geocache.py).
+        self.geocache_auto_lookup: bool = os.environ.get("RADAR_GEOCACHE_AUTO", "1") == "1"
+
     def is_allowlisted(self, ip_str: str) -> bool:
         """Check whether an IP falls into hard-coded or dynamic allowlist CIDRs."""
         try:
