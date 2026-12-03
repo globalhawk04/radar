@@ -1,0 +1,625 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RADAR // System &amp; Active Defense Control Plane</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="pulse-dot" id="ws-dot"></span>
+      <div>
+        <div class="brand-title">RADAR // WATCHTOWER</div>
+        <div class="brand-sub" id="host-meta">Connecting to local node...</div>
+      </div>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="system">System &amp; GPU</button>
+      <button class="tab" data-tab="docker">Docker &amp; Logs</button>
+      <button class="tab" data-tab="network">Network &amp; LAN</button>
+      <button class="tab" data-tab="threats">Threat Radar &amp; Jail <span class="pill" id="threat-badge">0</span></button>
+      <button class="tab" data-tab="bolton">Website Bolt-Ons</button>
+      <button class="tab" data-tab="library">Library</button>
+    </nav>
+
+    <div class="top-actions">
+      <button class="btn btn-sm" id="btn-cmd-palette" title="Command Palette (Ctrl+K)">&#8984;K Search</button>
+      <label class="layer-chip" title="Show plain-English explanations inline under technical badges"><input type="checkbox" id="chk-learner-mode" checked /><span>Learner Mode</span></label>
+      <span class="badge" id="fw-mode-badge">FW: DRY-RUN</span>
+      <button class="btn btn-sm" id="btn-refresh">Refresh</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- GLOBAL POSTURE STRIP -->
+    <section class="posture-strip" id="posture-strip">
+      <div class="posture-card" data-jump-tab="system">
+        <span class="posture-dot" id="posture-host-dot"></span>
+        <div>
+          <div class="posture-title">Host &amp; Processes</div>
+          <div class="posture-sub" id="posture-host-sub">Checking...</div>
+        </div>
+      </div>
+      <div class="posture-card" data-jump-tab="docker">
+        <span class="posture-dot" id="posture-docker-dot"></span>
+        <div>
+          <div class="posture-title">Docker Posture</div>
+          <div class="posture-sub" id="posture-docker-sub">Checking...</div>
+        </div>
+      </div>
+      <div class="posture-card" data-jump-tab="network">
+        <span class="posture-dot" id="posture-net-dot"></span>
+        <div>
+          <div class="posture-title">LAN &amp; Exposure</div>
+          <div class="posture-sub" id="posture-net-sub">Checking...</div>
+        </div>
+      </div>
+      <div class="posture-card" data-jump-tab="threats">
+        <span class="posture-dot" id="posture-threat-dot"></span>
+        <div>
+          <div class="posture-title">Active Threats</div>
+          <div class="posture-sub" id="posture-threat-sub">Checking...</div>
+        </div>
+      </div>
+      <div class="posture-actions">
+        <button class="btn btn-sm btn-amber" id="btn-simulate-incident" title="Run a safe end-to-end attack simulation & open its Kill-Chain Storyline">Simulate Incident</button>
+      </div>
+    </section>
+    <!-- TAB 1: SYSTEM & GPU -->
+    <section class="panel active" id="tab-system">
+      <div class="kpi-grid">
+        <div class="card">
+          <div class="card-label">CPU Load</div>
+          <div class="kpi-val" id="kpi-cpu">--%</div>
+          <div class="kpi-sub" id="kpi-load">Load: --</div>
+          <div class="core-bars" id="cpu-cores"></div>
+          <svg class="sparkline" id="spark-cpu" viewBox="0 0 180 28" preserveAspectRatio="none" style="width:100%;height:26px;margin-top:6px;"></svg>
+        </div>
+        <div class="card">
+          <div class="card-label">Memory / Swap</div>
+          <div class="kpi-val" id="kpi-ram">--%</div>
+          <div class="kpi-sub" id="kpi-ram-sub">-- / -- GB</div>
+          <div class="bar"><div class="bar-fill" id="ram-bar"></div></div>
+          <svg class="sparkline" id="spark-ram" viewBox="0 0 180 28" preserveAspectRatio="none" style="width:100%;height:26px;margin-top:6px;"></svg>
+        </div>
+        <div class="card">
+          <div class="card-label">GPU Telemetry</div>
+          <div class="kpi-val" id="kpi-gpu">--</div>
+          <div class="kpi-sub" id="kpi-gpu-sub">Probing GPU...</div>
+          <div class="bar"><div class="bar-fill bar-cyan" id="gpu-bar"></div></div>
+        </div>
+        <div class="card">
+          <div class="card-label">Processes / Threads / Net</div>
+          <div class="kpi-val" id="kpi-procs">--</div>
+          <div class="kpi-sub" id="kpi-net">RX -- | TX --</div>
+          <svg class="sparkline" id="spark-net" viewBox="0 0 180 28" preserveAspectRatio="none" style="width:100%;height:26px;margin-top:6px;"></svg>
+        </div>
+      </div>
+
+      <div class="split-2">
+        <div class="card">
+          <div class="card-header">
+            <h3>Process Anomaly Alerts</h3>
+            <span class="muted">deleted binaries, /tmp exec, shell spawns</span>
+          </div>
+          <div id="proc-anomalies" class="list-box muted">No suspicious process anomalies detected.</div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h3>Storage &amp; GPU Compute Apps</h3>
+            <span class="muted">disks + thermal sensors</span>
+          </div>
+          <div id="disk-gpu-box" class="list-box"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>Active Processes &amp; Threads</h3>
+          <input type="text" id="proc-filter" class="input-sm" placeholder="Filter PID, name, user, cmdline..." />
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>PID</th><th>Name</th><th>Parent</th><th>User</th><th>CPU%</th><th>RAM</th><th>Threads</th><th>Flags</th><th>Command</th>
+              </tr>
+            </thead>
+            <tbody id="proc-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: DOCKER & LOGS -->
+    <section class="panel" id="tab-docker">
+      <div class="card">
+        <div class="card-header">
+          <h3>Docker Containers &amp; Security Posture</h3>
+          <span class="muted">flags: privileged, docker.sock mounts, host network</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th><th>Name</th><th>Image</th><th>State</th><th>CPU</th><th>Mem</th><th>Net I/O</th><th>Security Flags</th><th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="docker-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="split-2">
+        <div class="card">
+          <div class="card-header">
+            <h3 id="docker-log-title">Container Logs</h3>
+            <span class="muted">Click "Logs" on a container</span>
+          </div>
+          <pre class="terminal" id="docker-logs-pre">Select a container to stream recent logs...</pre>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h3>Host System Journal (journalctl)</h3>
+            <div class="row-gap">
+              <input type="text" id="journal-unit" class="input-sm" placeholder="unit (e.g. ssh, docker)" />
+              <button class="btn btn-sm" id="btn-load-journal">Load</button>
+            </div>
+          </div>
+          <pre class="terminal" id="journal-pre">Loading system journal...</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: NETWORK & LAN -->
+    <section class="panel" id="tab-network">
+      <details class="card net101" id="net101">
+        <summary><b>Network 101 — how to read this page</b> <span class="muted">(click to open / close)</span></summary>
+        <div class="net101-grid">
+          <div><h4>IP address</h4><p>A device's address on the network, like a house number. Yours is the green <b>THIS MACHINE (YOU)</b> card. On Wi-Fi, IPs are handed out by the router (DHCP) and can change.</p></div>
+          <div><h4>MAC address</h4><p>The hardware ID of a network chip (e.g. <code>f0:18:98:…</code>). The first half names the manufacturer. Phones and laptops now use <b>random MACs</b> for privacy, which is why many devices show as "Private / Randomized".</p></div>
+          <div><h4>Router / gateway</h4><p>The amber box. It connects this network to the internet. Every packet leaving the LAN goes through it.</p></div>
+          <div><h4>How RADAR finds devices</h4><p><b>ARP</b> asks "who has 10.0.0.5?" and every live device must answer. <b>mDNS/SSDP</b> listen for devices announcing themselves. <b>Ping sweeps</b> knock on every address. Devices that sleep, block pings or sit behind Wi-Fi "client isolation" stay hidden.</p></div>
+          <div><h4>Ports</h4><p>Numbered doors on a device (0–65535). An open port means a program is listening: 80/443 web, 22 SSH, 631 printing, 8009 Chromecast… Fewer open ports = smaller attack surface.</p></div>
+          <div><h4>Neighbor states</h4><p><b>REACHABLE</b> = talked to it seconds ago. <b>STALE</b> = known but not checked lately. <b>OFFLINE</b> = seen before, not in the latest sweep.</p></div>
+        </div>
+        <p class="muted" style="margin:0.5rem 0 0;">Workflow: click any device on the map or table → read <b>What is this?</b> → open <b>Scan Lab</b> and run a scan → every finding is explained. Use <b>◀ ▶</b> (or the <code>[</code> <code>]</code> keys) to walk through devices one by one.</p>
+      </details>
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3>3D Network Topology Map</h3>
+            <span class="muted" id="topo-summary">Mapping gateways, LAN neighbors, Docker bridges &amp; outbound apps...</span>
+          </div>
+          <div class="row-gap">
+            <input type="text" id="lan-cidr" class="input-sm" placeholder="Optional /24 (auto-safe)" title="Big networks (yours is a /14 = 262,144 addresses) are swept one /24 (256 addresses) at a time. Leave blank for your own /24 + the router's /24, or type another, e.g. 10.246.153.0/24" />
+            <button class="btn btn-sm btn-amber" id="btn-run-all-scans" title="Run Full Scan + mDNS/SSDP + Live Probe + Deep Profile">Run All Scans</button>
+            <div class="dropdown-wrap">
+              <button class="btn btn-sm btn-cyan" id="btn-scans-menu">Scans &#9662;</button>
+              <div class="dropdown-menu hidden" id="scans-dropdown">
+                <button class="dropdown-item" id="btn-full-scan">Scan Both Now (ARP + Nmap)</button>
+                <button class="dropdown-item" id="btn-lan-scan">Scan /24 LAN (Nmap)</button>
+                <button class="dropdown-item" id="btn-arp-scan">ARP Scan (L2)</button>
+                <button class="dropdown-item" id="btn-probe-live">Probe Live Ports</button>
+                <button class="dropdown-item" id="btn-mdns-ssdp">mDNS + SSDP Sweep</button>
+                <button class="dropdown-item" id="btn-profile-all">Deep Profile All Live</button>
+                <button class="dropdown-item" id="btn-passive-capture">Passive Capture (4s)</button>
+              </div>
+            </div>
+            <label class="layer-chip" title="Automatically fingerprint newly seen live hosts during scans"><input type="checkbox" id="chk-auto-probe" /><span>Auto-Probe New</span></label>
+            <button class="btn btn-sm" id="btn-auto-scan" title="Every 2 minutes: re-discover devices, then let Auto-Lab run every scan on any device that is new or whose results are older than the Auto-Lab skip window">All Scans Auto-Run: OFF</button>
+          </div>
+        </div>
+        <div class="topo-toolbar">
+          <div class="row-gap">
+            <span class="card-label" style="margin-right:0.2rem;">Layers:</span>
+            <label class="layer-chip"><input type="checkbox" id="layer-lan" checked /><span>Router &amp; LAN</span></label>
+            <label class="layer-chip"><input type="checkbox" id="layer-docker" checked /><span>Docker</span></label>
+            <label class="layer-chip"><input type="checkbox" id="layer-outbound" checked /><span>Outbound Apps</span></label>
+            <label class="layer-chip"><input type="checkbox" id="layer-inbound" checked /><span>Inbound / Threats</span></label>
+            <label class="layer-chip"><input type="checkbox" id="chk-group-apps" checked /><span>Group by App</span></label>
+            <label class="layer-chip"><input type="checkbox" id="chk-show-my-label" checked /><span>My Label</span></label>
+            <label class="layer-chip"><input type="checkbox" id="chk-show-labels" checked /><span>Node Labels</span></label>
+            <label class="layer-chip"><input type="checkbox" id="chk-show-sublabels" /><span>All IP Labels</span></label>
+          </div>
+          <div class="row-gap">
+            <button class="btn btn-sm" id="btn-zoom-out" title="Zoom out">-</button>
+            <span class="muted" id="zoom-readout" style="min-width:40px;text-align:center;">100%</span>
+            <button class="btn btn-sm" id="btn-zoom-in" title="Zoom in">+</button>
+            <button class="btn btn-sm" id="btn-topo-spin">Auto-Spin</button>
+            <button class="btn btn-sm" id="btn-topo-flat">2D Flat</button>
+            <button class="btn btn-sm btn-cyan" id="btn-topo-reset">Reset 3D</button>
+          </div>
+          <div class="row-gap" style="width:100%;border-top:1px solid #1b2533;padding-top:0.4rem;">
+            <span class="card-label" style="margin-right:0.2rem;">Device Filter:</span>
+            <div class="row-gap" id="type-filter-bar"></div>
+          </div>
+          <div class="row-gap" style="width:100%;border-top:1px solid #1b2533;padding-top:0.4rem;">
+            <span class="card-label" style="margin-right:0.2rem;" title="Filters the 3D map and the LAN table by live neighbor state">Presence:</span>
+            <div class="row-gap" id="presence-filter-bar"></div>
+            <div class="presence-log" id="presence-log"></div>
+          </div>
+        </div>
+        <div id="net-scan-status" class="muted" style="margin-bottom:0.5rem;"></div>
+        <div class="autolab-panel" id="autolab-panel">
+          <div class="row-gap" style="justify-content:space-between;">
+            <div class="row-gap">
+              <b>Auto-Lab</b>
+              <span class="muted">Runs every Device Lab scan on every live device and saves the results — click any IP afterwards to read them.</span>
+            </div>
+            <div class="row-gap">
+              <label class="muted" title="How many devices are scanned at the same time">Parallel
+                <select id="autolab-conc" class="input-sm"><option>1</option><option>2</option><option selected>3</option><option>4</option><option>6</option></select></label>
+              <label class="muted" title="Don't repeat a scan that already succeeded on that device within this window">Skip if done in last
+                <select id="autolab-fresh" class="input-sm"><option value="0">never skip</option><option value="6">6 h</option><option value="24" selected>24 h</option><option value="168">7 days</option></select></label>
+              <label class="layer-chip" title="Also try devices marked OFFLINE (they are skipped quickly if they don't answer)"><input type="checkbox" id="autolab-offline" /><span>Include offline</span></label>
+              <button class="btn btn-sm btn-amber" id="btn-autolab">Start Auto-Lab</button>
+            </div>
+          </div>
+          <div class="autolab-bar"><div class="autolab-fill" id="autolab-fill"></div></div>
+          <div class="muted" id="autolab-text">Idle.</div>
+        </div>
+        <div class="topo-layout">
+          <div class="topo-canvas-wrap">
+            <svg id="topology-svg" viewBox="0 0 980 500" preserveAspectRatio="xMidYMid meet"></svg>
+            <div class="topo-legend">
+              <span><i class="dot dot-gw"></i>Router (GW)</span>
+              <span><i class="dot dot-host"></i>This Machine (YOU)</span>
+              <span><i class="dot dot-lan"></i>LAN Device</span>
+              <span><i class="dot dot-docker"></i>Docker</span>
+              <span><i class="dot dot-ext"></i>Outbound App (YOU &rarr;)</span>
+              <span><i class="dot dot-threat"></i>Inbound / Flagged (&rarr; YOU)</span>
+              <span class="muted" style="margin-left:auto;">Drag: 3D Rotate &middot; Shift+Drag: Pan &middot; Wheel: Zoom</span>
+            </div>
+          </div>
+          <div class="topo-inspector" id="topo-inspector">
+            <div class="muted">Click any device on the map or in the table below to open it in the Device Lab.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="split-2">
+        <div class="card">
+          <div class="card-header">
+            <h3>LAN / Router Neighbor Radar (All Map Nodes)</h3>
+            <div class="row-gap">
+              <label class="layer-chip" title="Hide randomized/private MACs"><input type="checkbox" id="chk-hide-random" /><span>Hide Random MAC</span></label>
+              <button class="btn btn-sm" id="btn-prune-lan" title="Remove untrusted offline entries older than 24h">Prune Stale</button>
+              <input type="text" id="lan-filter" class="input-sm" placeholder="Filter IP, name, vendor, type, role..." />
+            </div>
+          </div>
+          <div class="row-gap" style="margin-bottom:0.55rem;justify-content:space-between;">
+            <div class="row-gap">
+              <span class="muted" id="lan-selected-count">0 selected</span>
+              <button class="btn btn-sm btn-cyan" id="btn-scan-selected-nmap">Scan Selected (Nmap)</button>
+              <button class="btn btn-sm" id="btn-probe-selected">Probe Selected</button>
+              <button class="btn btn-sm" id="btn-profile-selected">Profile Selected</button>
+            </div>
+            <select id="lan-role-filter" class="input-sm" title="Filter by topology role">
+              <option value="all">Role: Synced with 3D Map</option>
+              <option value="lan">LAN &amp; Gateway Only</option>
+              <option value="host">This Machine (YOU)</option>
+              <option value="docker">Docker Containers</option>
+              <option value="outbound">Outbound Peers / Apps</option>
+              <option value="inbound">Inbound / Threats</option>
+            </select>
+          </div>
+          <div class="table-wrap max-h">
+            <table>
+              <thead><tr><th><input type="checkbox" id="chk-lan-select-all" title="Select all visible" /></th><th>IP / Target</th><th>Role / Type</th><th>Hostname</th><th>MAC &amp; Vendor (OUI)</th><th>Iface</th><th>State</th><th>Last Seen</th><th>Scans &amp; Info</th></tr></thead>
+              <tbody id="lan-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Listening Ports &amp; Exposure Audit</h3>
+            <span class="muted">0.0.0.0 / :: = reachable externally</span>
+          </div>
+          <div class="table-wrap max-h">
+            <table>
+              <thead><tr><th>Proto</th><th>Bind IP</th><th>Port</th><th>Process</th><th>Exposure</th></tr></thead>
+              <tbody id="listen-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>Active Socket Connections</h3>
+          <span class="muted" id="conn-summary">Highlights unusual outbound C2/reverse-shell ports</span>
+        </div>
+        <div class="table-wrap max-h">
+          <table>
+            <thead><tr><th>Dir</th><th>Proto</th><th>State</th><th>Local</th><th>Remote Peer</th><th>Port</th><th>Process</th><th>Flags</th><th>Actions</th></tr></thead>
+            <tbody id="conn-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: THREAT RADAR & CONTAINMENT -->
+    <section class="panel" id="tab-threats">
+      <div class="card policy-bar">
+        <div class="row-gap">
+          <label class="toggle">
+            <input type="checkbox" id="chk-auto-enforce" checked />
+            <span>Auto-Enforce Escalation (Tarpit &rarr; Jail &rarr; Ban)</span>
+          </label>
+          <label class="toggle">
+            <input type="checkbox" id="chk-fw-armed" />
+            <span>Arm nftables Firewall (off = safe Dry-Run)</span>
+          </label>
+          <label class="toggle">
+            <input type="checkbox" id="chk-bg-scan" checked />
+            <span>Server Background LAN Scan</span>
+          </label>
+          <label class="toggle">
+            <input type="checkbox" id="chk-ignore-random-mac" checked />
+            <span>Ignore Random MAC Alerts</span>
+          </label>
+        </div>
+        <div class="row-gap">
+          <button class="btn btn-sm" id="btn-toggle-threat-settings">Settings &#9662;</button>
+          <button class="btn btn-sm" id="btn-oss-tools">OSS Tools &amp; Scanners</button>
+          <button class="btn btn-sm btn-cyan" id="btn-threat-guide">Threat Field Guide</button>
+          <button class="btn btn-sm btn-amber" id="btn-simulate">Simulate Attack Probe</button>
+        </div>
+      </div>
+
+      <div class="card policy-bar hidden" id="threat-settings-panel">
+        <div class="row-gap" style="flex:1;">
+          <input type="text" id="inp-webhook-url" class="input-sm" style="min-width:230px;flex:1;" placeholder="Webhook URL (Discord / Slack / ntfy / JSON)" />
+          <button class="btn btn-sm" id="btn-test-webhook">Test Webhook</button>
+          <input type="text" id="inp-lease-source" class="input-sm" style="min-width:210px;flex:1;" placeholder="Router DHCP leases path or URL (dnsmasq/Pi-hole/JSON)" />
+          <input type="number" id="inp-bg-interval" class="input-sm" style="width:76px;" min="10" max="3600" value="30" title="Server background scan interval (seconds)" />
+          <button class="btn btn-sm btn-cyan" id="btn-save-policy">Save Settings</button>
+        </div>
+        <span class="muted" id="policy-save-status"></span>
+      </div>
+
+      <div class="card sentry-card" id="sentry-card">
+        <div class="card-header">
+          <div>
+            <h3>Home Sentry — is this machine being probed?</h3>
+            <span class="muted">Always-on while RADAR runs. Decoy ports catch scanners; the inbound watcher sees devices connecting to your real services.</span>
+          </div>
+          <div class="row-gap">
+            <button class="btn btn-sm btn-cyan" id="btn-sentry-test" title="Pushes a fake port scan from a documentation-only IP through the real detection, scoring, alert and notification pipeline">Run Self-Test</button>
+          </div>
+        </div>
+        <div id="sentry-body" class="sentry-body"><div class="muted">Loading sentry status…</div></div>
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <h3>Security &amp; Integrity Alerts</h3>
+          <div class="row-gap">
+            <span class="muted">Gateway MAC changes, new LAN devices, process anomalies &amp; container risks</span>
+            <button class="btn btn-sm" id="btn-ack-alerts">Acknowledge All</button>
+          </div>
+        </div>
+        <div class="table-wrap max-h">
+          <table>
+            <thead><tr><th>Time</th><th>Severity</th><th>Source</th><th>Category</th><th>Subject</th><th>Details</th><th>Ack</th></tr></thead>
+            <tbody id="alerts-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>Tracked Threat Actors &amp; Active Containment</h3>
+          <span class="muted">Canary traps, payload probes &amp; sliding-window risk scores</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>IP</th><th>Score</th><th>Status</th><th>Hits</th><th>Categories</th><th>Intel / Network</th><th>Containment Actions</th>
+              </tr>
+            </thead>
+            <tbody id="actors-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="split-2">
+        <div class="card">
+          <div class="card-header">
+            <h3>Live Attack &amp; Probe Feed</h3>
+            <div class="row-gap">
+              <button class="btn btn-sm" id="btn-clear-simulated" title="Remove everything created by Simulate / Self-Test (documentation-only IPs like 203.0.113.42)">Clear Simulated</button>
+              <button class="btn btn-sm btn-red" id="btn-clear-feed" title="Wipe all events, actors, honeypot logs, enforcement history and their alerts">Clear Entire Feed</button>
+            </div>
+          </div>
+          <div class="table-wrap max-h">
+            <table>
+              <thead><tr><th>Time</th><th>IP</th><th>Site</th><th>Category</th><th>Target</th><th>+Score</th></tr></thead>
+              <tbody id="events-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Honeypot Jail Session Replay</h3>
+            <span class="muted">Captured payloads &amp; decoy credentials</span>
+          </div>
+          <div class="table-wrap max-h">
+            <table>
+              <thead><tr><th>Time</th><th>IP</th><th>Lure</th><th>Request</th><th>Captured Body</th></tr></thead>
+              <tbody id="hp-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>Enforcement &amp; Firewall Audit Log</h3>
+        </div>
+        <div class="table-wrap max-h">
+          <table>
+            <thead><tr><th>Time</th><th>IP</th><th>Action</th><th>Mode</th><th>Reason</th><th>Command</th></tr></thead>
+            <tbody id="enf-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: WEBSITE BOLT-ON KIT -->
+    <section class="panel" id="tab-bolton">
+      <div class="card">
+        <div class="card-header">
+          <h3>Connected Websites &amp; Sensors</h3>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Site ID</th><th>Name</th><th>URL</th><th>Events Flagged</th><th>Last Heartbeat</th></tr></thead>
+            <tbody id="sites-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="split-2">
+        <div class="card">
+          <div class="card-header"><h3>1. Python / FastAPI Bolt-On</h3></div>
+          <pre class="terminal">from sensors.radar_middleware import RadarMiddleware
+
+app.add_middleware(
+    RadarMiddleware,
+    radar_url="http://127.0.0.1:8765",
+    radar_token="&lt;contents of .radar_token&gt;",
+    site="my-fastapi-site",
+)
+# Automatically inspects requests, serves canary traps,
+# tarpits scanners, and forwards jailed actors to /jail!</pre>
+        </div>
+        <div class="card">
+          <div class="card-header"><h3>2. Node / Express Bolt-On</h3></div>
+          <pre class="terminal">const { radarMiddleware } = require("./sensors/radar-express");
+
+app.use(radarMiddleware({
+  radarUrl: "http://127.0.0.1:8765",
+  radarToken: process.env.RADAR_TOKEN,
+  site: "my-express-site",
+}));</pre>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header"><h3>3. Zero-Code Nginx / Caddy Log Tailer</h3></div>
+        <pre class="terminal">python3 sensors/nginx_tailer.py \
+  --log /var/log/nginx/access.log \
+  --site prod-web \
+  --radar-url http://127.0.0.1:8765 \
+  --token "$(cat .radar_token)"</pre>
+      </div>
+    </section>
+
+    <!-- TAB 6: LIBRARY -->
+    <section class="panel" id="tab-library">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3>RADAR Knowledge Library</h3>
+            <span class="muted">Every service, protocol language, open-source scanner, and threat rule: what it does, how to use it, and why it matters.</span>
+          </div>
+          <div class="row-gap">
+            <input type="text" id="library-filter" class="input-sm" style="min-width:240px;" placeholder="Search services, ports, tools, threats..." />
+            <button class="btn btn-sm btn-cyan" id="btn-refresh-library">Refresh</button>
+          </div>
+        </div>
+        <div class="row-gap" id="library-cat-bar" style="margin-bottom:0.75rem;">
+          <button class="filter-pill active" data-lib-cat="all">All</button>
+          <button class="filter-pill" data-lib-cat="services">RADAR Services</button>
+          <button class="filter-pill" data-lib-cat="protocols">Protocols &amp; Languages</button>
+          <button class="filter-pill" data-lib-cat="tools">OSS Tools &amp; Scanners</button>
+          <button class="filter-pill" data-lib-cat="threats">Threat &amp; Anomaly Rules</button>
+        </div>
+        <div id="library-body" class="guide-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL: ABUSE REPORT / AUTH -->
+  <div class="modal hidden" id="report-modal">
+    <div class="modal-box">
+      <div class="card-header">
+        <h3 id="report-title">Abuse Report Packet</h3>
+        <button class="btn btn-sm" id="btn-close-report">Close</button>
+      </div>
+      <pre class="terminal" id="report-pre"></pre>
+      <div class="row-gap" style="margin-top:0.75rem;">
+        <button class="btn btn-sm btn-cyan" id="btn-copy-report">Copy Report</button>
+        <button class="btn btn-sm btn-red" id="btn-submit-abuseipdb">Submit to AbuseIPDB</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- SLIDE-OVER INSPECTOR DRAWER -->
+  <div class="drawer-backdrop hidden" id="explain-modal">
+    <aside class="drawer-panel">
+      <div class="card-header drawer-header">
+        <h3 id="explain-title">Threat &amp; Anomaly Breakdown</h3>
+        <button class="btn btn-sm" id="btn-close-explain">Close (Esc)</button>
+      </div>
+      <div id="explain-body" class="explain-body"></div>
+    </aside>
+  </div>
+
+  <!-- COMMAND PALETTE (Ctrl+K) -->
+  <div class="modal hidden" id="cmd-palette">
+    <div class="modal-box" style="max-width:640px;">
+      <div class="card-header">
+        <h3>Quick Command &amp; Search</h3>
+        <button class="btn btn-sm" id="btn-close-cmd">Esc</button>
+      </div>
+      <input type="text" id="cmd-input" class="input-sm" style="width:100%;margin-bottom:0.65rem;padding:0.55rem 0.7rem;" placeholder="Type an IP, port (1883), threat (sqli), tool, or action..." />
+      <div id="cmd-results" class="guide-list" style="max-height:360px;overflow-y:auto;"></div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toast-container"></div>
+
+  <div class="modal hidden" id="guide-modal">
+    <div class="modal-box" style="max-width:860px;max-height:85vh;overflow-y:auto;">
+      <div class="card-header">
+        <h3>RADAR Threat &amp; Tactic Field Guide</h3>
+        <div class="row-gap">
+          <input type="text" id="guide-filter" class="input-sm" placeholder="Filter tactics, CWE, rules..." />
+          <button class="btn btn-sm" id="btn-close-guide">Close</button>
+        </div>
+      </div>
+      <div id="guide-body" class="guide-list"></div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="tools-modal">
+    <div class="modal-box" style="max-width:760px;max-height:85vh;overflow-y:auto;">
+      <div class="card-header">
+        <h3>Open-Source Security &amp; Discovery Tools</h3>
+        <button class="btn btn-sm" id="btn-close-tools">Close</button>
+      </div>
+      <div id="tools-body" class="guide-list"></div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="auth-modal">
+    <div class="modal-box" style="max-width:440px;">
+      <h3>RADAR Authentication Required</h3>
+      <p class="muted" style="margin:0.5rem 0 1rem;">Paste the local token from <code>.radar_token</code>:</p>
+      <input type="password" id="auth-token-input" class="input-sm" style="width:100%;margin-bottom:0.75rem;" placeholder="RADAR_TOKEN" />
+      <button class="btn btn-cyan" id="btn-auth-submit" style="width:100%;">Unlock Control Plane</button>
+    </div>
+  </div>
+
+  <script src="/static/device_lab.js"></script>
+  <script src="/static/sentry.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
