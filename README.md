@@ -2,106 +2,19 @@
 
 RADAR is a single-launcher (`.sh`) local operations and security dashboard designed for Linux hosts and multi-site web stacks.
 
-## Requirements
-
-- **Linux** (tested on Fedora 44; Debian/Ubuntu, Arch, openSUSE and Alpine package names are mapped too)
-- **python3 3.9+** — on Debian/Ubuntu also `sudo apt install python3-venv`
-- **git** (to clone) and **curl** (used to fetch Trivy when the distro doesn't package it)
-- **sudo** rights, once, so the scan tools can be installed
-
-Everything else (Python packages, scan tools, auth token, database) is set up automatically on first run.
-
-## Install on a new machine
+## Quick Start
 
 ```bash
-git clone https://github.com/<your-user>/radar.git
-cd radar
 ./radar.sh
 ```
 
-On the **first** run, `./radar.sh`:
+Options:
+- `./radar.sh --port 8765` (default `127.0.0.1:8765`)
+- `./radar.sh --no-browser` (headless / SSH tunnel mode)
+- `./radar.sh --check` (run pytest verification suite)
+- `./radar.sh --install-service` / `--uninstall-service` (manage user-level `systemd` service)
 
-1. Creates `.venv/` and installs `requirements.txt` into it.
-2. Installs any missing **scan tools** (see below) — it asks for your sudo password once.
-3. Generates a fresh auth token in `.radar_token` (`chmod 600`).
-4. Starts the server on `127.0.0.1:8765` and opens the dashboard in your browser.
-
-Later runs skip whatever is already in place, so startup is fast and doesn't ask for a password again.
-
-If you see `Permission denied` (the executable bit got lost, e.g. after a zip download), run it through bash instead — it works identically:
-
-```bash
-bash radar.sh
-```
-
-### Options
-
-| Option | What it does |
-|---|---|
-| `--port 8765` | Port to listen on (default `8765`) |
-| `--host 127.0.0.1` | Bind address (default loopback — keep it that way, see Security Notes) |
-| `--no-browser` | Don't open a browser (headless / SSH-tunnel use) |
-| `--skip-tools` | Don't check for or install system scan tools |
-| `--install-tools` | Retry installing tools that failed on an earlier run |
-| `--check` | Run the pytest suite and exit |
-
-### Scan tools
-
-RADAR drives these external programs. `install-tools.sh` (run automatically by `radar.sh`) installs any that are missing using your distro's package manager (`dnf`, `apt`, `pacman`, `zypper`, `yum` or `apk`):
-
-| Tool | Used for |
-|---|---|
-| `nmap` | LAN discovery, port / service / OS / UDP scans |
-| `arp-scan` | Fast ARP sweep of the local network |
-| `tcpdump`, `tshark` | Passive packet capture |
-| `avahi-browse`, `avahi-resolve`, `dig` | mDNS / DNS name lookups |
-| `tracepath` | Route / hop discovery |
-| `iw`, `iwgetid` | Wi-Fi interface and SSID |
-| `trivy` | Container image vulnerability scans |
-| `suricata`, `zeek` | IDS event ingestion |
-| `yara` | Malware signature scans |
-| `p0f` | Passive OS fingerprinting |
-
-Details:
-
-- **nmap raw sockets:** after installing nmap the script runs `setcap cap_net_raw,cap_net_admin,cap_net_bind_service+eip` on the nmap binary, so OS-fingerprint and UDP scans work while RADAR itself stays an unprivileged user.
-- **Trivy** falls back to Aqua Security's official installer into the project-local `.tools/bin/` (no root needed) when the distro has no package. `radar.sh` puts that directory on the server's `PATH`.
-- **Not every tool exists on every distro** (e.g. `zeek` usually needs the [Zeek OBS repo](https://zeek.org/get-zeek/); Fedora no longer ships `iwgetid`). Those are reported and skipped — RADAR still starts and the related feature just shows as unavailable. Tools that couldn't be installed are remembered in `.tools/attempted` so you aren't prompted every launch; use `./radar.sh --install-tools` to retry.
-- With no terminal for a sudo prompt (e.g. started from a service), system packages are skipped with a warning — run `./install-tools.sh` once in a terminal.
-
-```bash
-./install-tools.sh --status    # show what is / isn't installed
-./install-tools.sh             # install anything missing
-./install-tools.sh --force     # also retry tools that failed before
-```
-
-### Updating
-
-```bash
-git pull
-./radar.sh
-```
-
-If `requirements.txt` changed, the Python dependencies are reinstalled automatically.
-
-### Troubleshooting
-
-- **`address already in use` on port 8765** — RADAR (or something else) is already running. Open the existing one, or find and stop it:
-  ```bash
-  ss -ltnp | grep 8765     # shows the PID
-  kill <pid>
-  ```
-  Or run a second instance on another port: `./radar.sh --port 8766`.
-- **`yara-python` fails to build** — it needs a C compiler and Python headers. The installer warns and continues; RADAR falls back to the `yara` CLI binary.
-- **Lost the dashboard link** — it's `http://127.0.0.1:8765/?token=$(cat .radar_token)`.
-
-### What is *not* in the repository
-
-`.gitignore` keeps machine-local state out of git: `.radar_token` (your secret auth token), `.venv/`, `.tools/`, `data/` (the sqlite database with your scan history and LAN inventory) and `dist/`. Each machine generates its own on first run. **Never commit `.radar_token` or `data/`.**
-
-### Offline copy (without GitHub)
-
-`./package.sh` builds a clean archive in `dist/` (e.g. `dist/radar-20261203.tar.gz` + `.sha256`) with the same exclusions. On the target: `tar xzf radar-*.tar.gz && cd radar && ./radar.sh`.
+On first run, `./radar.sh` creates `.venv`, installs `requirements.txt`, generates `.radar_token` (`chmod 600`), and opens the authenticated dashboard in your browser.
 
 ---
 
@@ -119,13 +32,30 @@ If `requirements.txt` changed, the Python dependencies are reinstalled automatic
 - **Bolt-On Kit (`sensors/`)**:
   - `sensors/radar_middleware.py` for FastAPI/Starlette websites
   - `sensors/radar-express.js` for Node/Express websites
-  - `sensors/nginx_tailer.py` for zero-code Nginx/Caddy access log ingestion
+  - `sensors/nginx_tailer.py` for Nginx access log ingestion
+  - `sensors/caddy_tailer.py` for Caddy JSON access log ingestion
+  - `sensors/apache_tailer.py` for Apache combined/vhost access log ingestion
+  - `sensors/radar_spoke.py` for lightweight multi-host hub/spoke telemetry reporting
 
 ### Phase 3: Containment, Deception Jail, Tarpit & Abuse Reporting
 - **Honeypot Jail (`/jail/*`)**: Serves convincing decoy `.env` honey-tokens, fake admin portals, and fake API keys while recording every payload and login attempt into the **Honeypot Jail Session Replay**.
 - **Async Tarpit (`/tarpit/*`)**: Streams slow fake directory trees to stall automated scanners without blocking worker threads.
 - **Safe `nftables` Enforcement**: Starts in **DRY-RUN** mode by default. Uses a dedicated `inet radar_shield` table with TTL timeouts and strict allowlist guards (`127.0.0.0/8`, `::1/128`, plus any operator allowlist entries) to prevent self-lockout.
-- **Threat-Intel & Abuse Reporting**: Enriches public IPs with reverse DNS, RDAP network/abuse contacts, and optional AbuseIPDB checks (`ABUSEIPDB_API_KEY`), generating ready-to-send abuse report packets.
+- **Threat-Intel & Abuse Reporting**: Enriches public IPs with reverse DNS, RDAP network/abuse contacts, and optional AbuseIPDB checks (`ABUSEIPDB_API_KEY`), generating ready-to-send abuse report packets and one-click `.zip` incident evidence bundles (`/api/threats/export/{ip}`).
+- **YARA Rule Studio & Tester**: Compile, save, and test custom `.yar` rules against decoded attack payloads (`yara-python`).
+- **Home Sentry**: Always-on decoy port tripwires and inbound connection watcher.
+- **Security Digest**: 24h summary of threat events, containment actions, alerts, and new LAN devices, with one-click webhook delivery.
+
+### Phase 4: Host Guard, LAN Intelligence & Multi-Host
+- **Host Guard**: SSH / `sudo` auth log watcher, Baseline Drift Detection (listening ports, `systemd` services, cron entries, Docker posture, `~/.ssh/authorized_keys`), and File Integrity Monitoring (FIM) with SHA-256 hashing.
+- **LAN Intelligence**: Non-gateway IP→MAC change (ARP spoof) alerts, host port-drift alerts, Pi-hole / AdGuard Home / `dnsmasq` DNS query visibility with DGA/punycode heuristics, and TLS certificate expiry monitoring.
+- **Multi-Host Hub/Spoke**: Connect remote Linux servers/Raspberry Pis via `sensors/radar_spoke.py` over Tailscale, WireGuard, or SSH tunnels.
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE).
 
 ---
 
@@ -145,22 +75,12 @@ Click any device on the 3D map **or any row in the LAN table** and it opens in t
 - **Results & history** — findings are explained one by one, every open port expands into a protocol lesson, raw tool output is available, and the last 25 runs per device are kept (`scan_runs` table).
 - Walk through devices with **◀ ▶** or the `[` `]` keys. **Network 101** at the top of the tab explains IPs, MACs, ARP, ports and neighbor states (open by default in Learner Mode).
 
-OS Fingerprint and UDP scans need raw sockets. `./radar.sh` grants this to nmap automatically when it installs the scan tools; to do it by hand (without running RADAR as root):
+OS Fingerprint and UDP scans need raw sockets. To enable them without running RADAR as root:
 
 ```bash
-sudo setcap cap_net_raw,cap_net_admin,cap_net_bind_service+eip "$(readlink -f "$(command -v nmap)")"
+sudo setcap cap_net_raw,cap_net_admin,cap_net_bind_service+eip /usr/bin/nmap
 ```
 
 Only scan devices you own or are allowed to test — on shared Wi-Fi (campus, office, hotel) port/OS scans of other people's devices can break the network's acceptable-use policy.
 
 **Discovery on large networks:** active sweeps stay capped at one /24 per target, but RADAR now also sweeps the router's /24 when the router sits outside yours (common on /14–/16 campus networks), and you can type any other /24 into the CIDR box.
-
-### Router Geo-Cache — remember where each router lives
-
-Open any gateway node in the Device Lab to see a **📍 Router Location** card (plus its live Wi-Fi SSID, when connected over Wi-Fi). It keys off the router's MAC address — stable across visits to the same place, unlike your own client MAC — so once tagged, the same router is recognized instantly next time, with no new lookup.
-
-- **Locate this router**: makes a single outbound public-IP geolocation lookup (ipinfo.io, falling back to ip-api.com) and caches the approximate city/region forever for that MAC. Never looks it up again once cached.
-- **Set manually / Edit**: name it (e.g. "Home", "Office") and/or pin exact coordinates — overrides or fills in the auto suggestion.
-- **Forget**: deletes the cached entry for that router.
-
-Set `RADAR_GEOCACHE_AUTO=0` to disable the automatic lookup entirely and go fully manual/offline — no outbound calls, ever.
