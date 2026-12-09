@@ -40,15 +40,30 @@ def parse_access_line(line: str) -> Optional[dict]:
 
 
 def tail_file(log_path: Path, site: str, radar_url: str, token: str) -> None:
+    import os
     url = radar_url.rstrip("/") + "/api/v1/sensor/ingest"
     headers = {"X-Radar-Token": token}
     with httpx.Client(timeout=3.0) as client:
-        with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+        fh = log_path.open("r", encoding="utf-8", errors="replace")
+        try:
             fh.seek(0, 2)
+            cur_ino = os.fstat(fh.fileno()).st_ino
+            last_stat = time.time()
             while True:
                 line = fh.readline()
                 if not line:
                     time.sleep(0.25)
+                    now = time.time()
+                    if now - last_stat >= 2.0:
+                        last_stat = now
+                        try:
+                            st = os.stat(log_path)
+                            if st.st_ino != cur_ino or st.st_size < fh.tell():
+                                fh.close()
+                                fh = log_path.open("r", encoding="utf-8", errors="replace")
+                                cur_ino = os.fstat(fh.fileno()).st_ino
+                        except OSError:
+                            pass
                     continue
                 parsed = parse_access_line(line)
                 if not parsed:
@@ -58,6 +73,8 @@ def tail_file(log_path: Path, site: str, radar_url: str, token: str) -> None:
                     client.post(url, headers=headers, json=parsed)
                 except Exception:
                     pass
+        finally:
+            fh.close()
 
 
 def main() -> None:

@@ -3,11 +3,17 @@
  * Requires Node 18+ (built-in fetch). Zero external npm dependencies.
  */
 
+function normalizeIp(raw) {
+  const s = String(raw || "").trim();
+  return s.startsWith("::ffff:") ? s.slice(7) : s;
+}
+
 function radarMiddleware({
   radarUrl = "http://127.0.0.1:8765",
   radarToken = "",
   site = "express-site",
   syncIntervalMs = 5000,
+  trustProxy = false,
 } = {}) {
   const baseUrl = radarUrl.replace(/\/+$/, "");
   let decisions = {};
@@ -43,8 +49,15 @@ function radarMiddleware({
 
   return async function radarHandler(req, res, next) {
     await maybeSync();
-    const peerIp = req.socket?.remoteAddress || req.ip || "127.0.0.1";
-    const status = decisions[peerIp];
+    const peerIp = normalizeIp(req.socket?.remoteAddress || req.ip || "127.0.0.1");
+    const xff = req.get("x-forwarded-for");
+    const xri = req.get("x-real-ip");
+    let clientIp = peerIp;
+    if (trustProxy) {
+      const fwd = (xff ? xff.split(",")[0].trim() : "") || (xri ? xri.trim() : "");
+      if (fwd) clientIp = normalizeIp(fwd);
+    }
+    const status = decisions[clientIp] || decisions[peerIp];
 
     if (status === "banned") {
       return res.status(403).json({ detail: "Access denied by RADAR shield" });
@@ -55,7 +68,7 @@ function radarMiddleware({
         const jailRes = await fetch(`${baseUrl}/jail${req.originalUrl}`, {
           method: req.method,
           headers: {
-            "X-Forwarded-For": peerIp,
+            "X-Forwarded-For": clientIp,
             "X-Radar-Site": site,
             "User-Agent": req.get("user-agent") || "",
           },

@@ -2,8 +2,14 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#1a1b18" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>RADAR // System &amp; Active Defense Control Plane</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <link rel="apple-touch-icon" href="/static/icon.svg" />
+  <link rel="manifest" href="/static/manifest.json" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -125,12 +131,47 @@
           <table>
             <thead>
               <tr>
-                <th>PID</th><th>Name</th><th>Parent</th><th>User</th><th>CPU%</th><th>RAM</th><th>Threads</th><th>Flags</th><th>Command</th>
+                <th class="num">PID</th><th>Name</th><th>Parent</th><th>User</th><th class="num">CPU%</th><th class="num">RAM</th><th class="num">Threads</th><th>Flags</th><th>Command</th>
               </tr>
             </thead>
             <tbody id="proc-tbody"></tbody>
           </table>
         </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>Host Guard: SSH Auth, Baseline Drift &amp; File Integrity (FIM)</h3>
+          <div class="inline-actions">
+            <button class="btn btn-sm" id="btn-host-auth">Scan SSH/Sudo</button>
+            <button class="btn btn-sm" id="btn-host-drift">Check Drift</button>
+            <button class="btn btn-sm" id="btn-host-drift-save">Save Drift Baseline</button>
+            <button class="btn btn-sm" id="btn-host-fim">Check FIM</button>
+            <button class="btn btn-sm" id="btn-host-fim-save">Save FIM Baseline</button>
+          </div>
+        </div>
+        <div class="grid-3" id="host-guard-grid">
+          <div>
+            <div class="muted" style="margin-bottom:4px;">SSH / Sudo Auth</div>
+            <div id="host-auth-summary" class="mono small-note">Click "Scan SSH/Sudo" to inspect recent auth logs.</div>
+          </div>
+          <div>
+            <div class="muted" style="margin-bottom:4px;">Baseline Drift (Ports / Services / Keys)</div>
+            <div id="host-drift-summary" class="mono small-note">Click "Check Drift" or save a baseline.</div>
+          </div>
+          <div>
+            <div class="muted" style="margin-bottom:4px;">File Integrity (FIM)</div>
+            <div id="host-fim-summary" class="mono small-note">Click "Check FIM" or save a baseline.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>Multi-Host Spoke Nodes</h3>
+          <button class="btn btn-sm" id="btn-refresh-spokes">Refresh Spokes</button>
+        </div>
+        <div id="spoke-nodes-body" class="muted">No remote spoke nodes reporting yet. Run <code>sensors/radar_spoke.py</code> on any server to connect it here.</div>
       </div>
     </section>
 
@@ -234,10 +275,6 @@
             <button class="btn btn-sm btn-cyan" id="btn-topo-reset">Reset 3D</button>
           </div>
           <div class="row-gap" style="width:100%;border-top:1px solid #1b2533;padding-top:0.4rem;">
-            <span class="card-label" style="margin-right:0.2rem;">Device Filter:</span>
-            <div class="row-gap" id="type-filter-bar"></div>
-          </div>
-          <div class="row-gap" style="width:100%;border-top:1px solid #1b2533;padding-top:0.4rem;">
             <span class="card-label" style="margin-right:0.2rem;" title="Filters the 3D map and the LAN table by live neighbor state">Presence:</span>
             <div class="row-gap" id="presence-filter-bar"></div>
             <div class="presence-log" id="presence-log"></div>
@@ -264,6 +301,11 @@
         </div>
         <div class="topo-layout">
           <div class="topo-canvas-wrap">
+            <div class="topo-hud" aria-label="Map controls">
+              <button class="btn btn-sm" id="hud-zoom-out" title="Zoom out">-</button>
+              <button class="btn btn-sm" id="hud-zoom-in" title="Zoom in">+</button>
+              <button class="btn btn-sm btn-cyan" id="hud-topo-reset" title="Reset 3D view">Reset</button>
+            </div>
             <svg id="topology-svg" viewBox="0 0 980 500" preserveAspectRatio="xMidYMid meet"></svg>
             <div class="topo-legend">
               <span><i class="dot dot-gw"></i>Router (GW)</span>
@@ -322,7 +364,7 @@
           </div>
           <div class="table-wrap max-h">
             <table>
-              <thead><tr><th>Proto</th><th>Bind IP</th><th>Port</th><th>Process</th><th>Exposure</th></tr></thead>
+              <thead><tr><th>Proto</th><th>Bind IP</th><th class="num">Port</th><th>Process</th><th>Exposure</th></tr></thead>
               <tbody id="listen-tbody"></tbody>
             </table>
           </div>
@@ -336,9 +378,30 @@
         </div>
         <div class="table-wrap max-h">
           <table>
-            <thead><tr><th>Dir</th><th>Proto</th><th>State</th><th>Local</th><th>Remote Peer</th><th>Port</th><th>Process</th><th>Flags</th><th>Actions</th></tr></thead>
+            <thead><tr><th>Dir</th><th>Proto</th><th>State</th><th>Local</th><th>Remote Peer</th><th class="num">Port</th><th>Process</th><th>Flags</th><th>Actions</th></tr></thead>
             <tbody id="conn-tbody"></tbody>
           </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>DNS Query Visibility &amp; TLS Certificate Monitor</h3>
+          <div class="inline-actions">
+            <button class="btn btn-sm" id="btn-dns-refresh">Scan DNS Logs</button>
+            <input type="text" id="tls-targets-input" class="input-sm" placeholder="example.com:443, 127.0.0.1:8443" style="width:min(240px, 100%);" />
+            <button class="btn btn-sm btn-cyan" id="btn-tls-check">Check TLS Certs</button>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div>
+            <div class="muted" style="margin-bottom:6px;">Pi-hole / AdGuard / dnsmasq Query Activity</div>
+            <div id="dns-intel-body" class="mono small-note">Click "Scan DNS Logs" to inspect local DNS queries and DGA heuristics.</div>
+          </div>
+          <div>
+            <div class="muted" style="margin-bottom:6px;">TLS Certificate Expiry &amp; Trust</div>
+            <div id="tls-intel-body" class="mono small-note">Enter host:port targets above and click "Check TLS Certs".</div>
+          </div>
         </div>
       </div>
     </section>
@@ -469,6 +532,41 @@
           </table>
         </div>
       </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <h3>YARA Rule Studio &amp; Payload Tester</h3>
+            <div class="inline-actions">
+              <button class="btn btn-sm" id="btn-yara-load">Load Rules</button>
+              <button class="btn btn-sm btn-cyan" id="btn-yara-save">Save Rule</button>
+              <button class="btn btn-sm" id="btn-yara-test">Test Sample</button>
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;margin-bottom:8px;">
+            <input type="text" id="yara-rule-name" class="input-sm" placeholder="rule_name" value="custom_lure" style="width:160px;" />
+            <select id="yara-rule-select" class="input-sm" style="flex:1;"></select>
+          </div>
+          <textarea id="yara-rule-source" class="input-sm mono" rows="6" style="width:100%;margin-bottom:8px;" placeholder="rule example { strings: $a = &quot;eval(&quot; condition: $a }"></textarea>
+          <textarea id="yara-sample-input" class="input-sm mono" rows="3" style="width:100%;margin-bottom:6px;" placeholder="Paste decoded payload or script snippet to test against YARA..."></textarea>
+          <div id="yara-test-result" class="mono small-note muted">Ready.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Security Digest &amp; Incident Evidence Export</h3>
+            <div class="inline-actions">
+              <button class="btn btn-sm" id="btn-digest-refresh">24h Digest</button>
+              <button class="btn btn-sm btn-cyan" id="btn-digest-send">Send Digest Webhook</button>
+            </div>
+          </div>
+          <pre id="digest-preview" class="terminal" style="min-height:110px;margin-bottom:10px;">Click "24h Digest" to generate a summary.</pre>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <input type="text" id="export-ip-input" class="input-sm" placeholder="Attacker IP to export (e.g. 203.0.113.55)" style="flex:1;" />
+            <button class="btn btn-sm btn-cyan" id="btn-export-bundle">Export Incident .zip</button>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- TAB 5: WEBSITE BOLT-ON KIT -->
@@ -512,12 +610,31 @@ app.use(radarMiddleware({
       </div>
 
       <div class="card">
-        <div class="card-header"><h3>3. Zero-Code Nginx / Caddy Log Tailer</h3></div>
+        <div class="card-header"><h3>3. Zero-Code Nginx Access Log Tailer</h3></div>
         <pre class="terminal">python3 sensors/nginx_tailer.py \
   --log /var/log/nginx/access.log \
   --site prod-web \
   --radar-url http://127.0.0.1:8765 \
   --token "$(cat .radar_token)"</pre>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header"><h3>4. Caddy JSON &amp; Apache Log Tailers</h3></div>
+          <pre class="terminal"># Caddy JSON access logs
+python3 sensors/caddy_tailer.py --log /var/log/caddy/access.log --site caddy-web --token "$(cat .radar_token)"
+
+# Apache combined / vhost logs
+python3 sensors/apache_tailer.py --log /var/log/apache2/access.log --site apache-web --token "$(cat .radar_token)"</pre>
+        </div>
+        <div class="card">
+          <div class="card-header"><h3>5. Multi-Host Spoke Agent</h3></div>
+          <pre class="terminal"># Run on any remote Linux host over Tailscale/WireGuard/SSH tunnel
+python3 sensors/radar_spoke.py \
+  --hub-url http://127.0.0.1:8765 \
+  --node-id web-node-01 \
+  --token "$(cat .radar_token)"</pre>
+        </div>
       </div>
     </section>
 

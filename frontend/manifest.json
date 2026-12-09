@@ -1,0 +1,17 @@
+{
+  "name": "RADAR // Watchtower",
+  "short_name": "RADAR",
+  "description": "System, Network & Active Web Defense Control Plane",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#272822",
+  "theme_color": "#1a1b18",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

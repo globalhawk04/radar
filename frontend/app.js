@@ -31,14 +31,19 @@ const state = {
     spinRaf: null,
     dragging: false,
     dragMode: "rotate",
+    dragNodeId: null,
+    hoverNodeId: null,
     moved: false,
     lastX: 0,
     lastY: 0,
+    velYaw: 0,
+    velPitch: 0,
+    inertiaRaf: null,
+    pinnedOffsets: new Map(), // nodeId -> { dx, dy, dz }
     groupOutboundByApp: true,
     showMyLabel: true,
     showLabels: true,
     showSublabels: false,
-    typeFilter: new Set(),
     // Presence filter: all | online | active | reachable | stale | offline (see LAN_PRESENCE_MODES)
     presence: ["all", "online", "active", "reachable", "stale", "offline"].includes(localStorage.getItem("radar_presence"))
       ? localStorage.getItem("radar_presence")
@@ -529,10 +534,18 @@ function initTokenFromUrl() {
 async function apiFetch(path, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
   if (state.token) headers["X-Radar-Token"] = state.token;
+  const hasContentType = Object.keys(headers).some((k) => k.toLowerCase() === "content-type");
+  if (typeof opts.body === "string" && !hasContentType) {
+    headers["Content-Type"] = "application/json";
+  }
   const res = await fetch(path, Object.assign({}, opts, { headers, credentials: "same-origin" }));
   if (res.status === 401) {
     document.getElementById("auth-modal").classList.remove("hidden");
     throw new Error("Unauthorized");
+  }
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData.detail || errData.error || `HTTP ${res.status}`);
   }
   return res.json();
 }
@@ -623,7 +636,7 @@ function renderSystem(data) {
   const anom = procs.anomalies || [];
   const anomBox = document.getElementById("proc-anomalies");
   if (!anom.length) {
-    anomBox.innerHTML = `<span class="muted">No suspicious process anomalies detected.</span>`;
+    anomBox.innerHTML = `<span class="badge badge-green">&#10003; 0 anomalies</span> <span class="muted">No suspicious process anomalies detected.</span>`;
   } else {
     anomBox.innerHTML = anom
       .map(
@@ -646,7 +659,12 @@ function renderSystem(data) {
   document.getElementById("disk-gpu-box").innerHTML =
     diskLines.join("") + gpuProcs.join("") + (temps.length ? `<div class="row-gap" style="margin-top:4px">${temps.join("")}</div>` : "");
 
-  // Process table
+  // Process table (track newly spawned PIDs for 8s highlight)
+  const nowTs = Date.now();
+  if (!state.seenPids) {
+    state.seenPids = new Map();
+    for (const p of procs.processes || []) state.seenPids.set(p.pid, nowTs - 10000);
+  }
   const filter = (document.getElementById("proc-filter").value || "").toLowerCase();
   const rows = (procs.processes || []).filter((p) => {
     if (!filter) return true;
@@ -654,17 +672,19 @@ function renderSystem(data) {
   });
   document.getElementById("proc-tbody").innerHTML = rows
     .map((p) => {
+      if (!state.seenPids.has(p.pid)) state.seenPids.set(p.pid, nowTs);
+      const isNewProc = nowTs - (state.seenPids.get(p.pid) || 0) < 8000;
       const flagHtml = (p.flags || []).length
         ? p.flags.map((f) => `<span class="badge badge-red">${escapeHtml(f)}</span>`).join(" ")
         : `<span class="muted">-</span>`;
-      return `<tr>
-        <td>${p.pid}</td>
+      return `<tr class="${isNewProc ? "row-new" : ""}">
+        <td class="num">${p.pid}</td>
         <td><b>${escapeHtml(p.name)}</b></td>
         <td>${escapeHtml(p.parent_name || "-")}</td>
         <td>${escapeHtml(p.user)}</td>
-        <td>${p.cpu_percent}%</td>
-        <td>${p.rss_mb} MB</td>
-        <td>${p.threads}</td>
+        <td class="num">${p.cpu_percent}%</td>
+        <td class="num">${p.rss_mb} MB</td>
+        <td class="num">${p.threads}</td>
         <td>${flagHtml}</td>
         <td class="wrap">${escapeHtml(p.cmdline)}</td>
       </tr>`;
@@ -777,56 +797,6 @@ function deviceTypeMeta(dt) {
   }
 }
 
-function renderTypeFilterBar(topology) {
-  const bar = document.getElementById("type-filter-bar");
-  if (!bar) return;
-  // Counts follow the presence filter, so "Active" + type pills show active counts per type.
-  const counts = {};
-  let totalLan = 0;
-  for (const n of topology?.nodes || []) {
-    if (n.role !== "lan" && n.role !== "gateway") continue;
-    if (!passesPresence(n, state.topo.presence)) continue;
-    const dt = lanDeviceType(n);
-    counts[dt] = (counts[dt] || 0) + 1;
-    totalLan += 1;
-  }
-
-  const activeSet = state.topo.typeFilter;
-  const allActive = activeSet.size === 0;
-  const defs = [
-    ["all", `All (${totalLan})`],
-    ["pc", `PC (${counts.pc || 0})`],
-    ["phone", `Phone (${counts.phone || 0})`],
-    ["tv", `TV (${counts.tv || 0})`],
-    ["iot", `IoT (${counts.iot || 0})`],
-    ["printer", `Printer (${counts.printer || 0})`],
-    ["network", `Net (${counts.network || 0})`],
-    ["router", `Router (${counts.router || 0})`],
-    ["unknown", `Unknown (${counts.unknown || 0})`],
-  ];
-
-  bar.innerHTML = defs
-    .map(([key, text]) => {
-      const isActive = key === "all" ? allActive : activeSet.has(key);
-      return `<button type="button" class="filter-pill ${isActive ? "active" : ""}" data-type-filter="${key}">${escapeHtml(text)}</button>`;
-    })
-    .join("");
-
-  bar.querySelectorAll(".filter-pill").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const k = btn.getAttribute("data-type-filter");
-      if (k === "all") {
-        state.topo.typeFilter.clear();
-      } else if (state.topo.typeFilter.has(k)) {
-        state.topo.typeFilter.delete(k);
-      } else {
-        state.topo.typeFilter.add(k);
-      }
-      if (state.latest) renderNetwork(state.latest);
-    });
-  });
-}
-
 function isRandomVendor(vendor) {
   return (vendor || "").toLowerCase().includes("randomized mac");
 }
@@ -881,11 +851,6 @@ function passesPresence(n, mode) {
 
 function lanDeviceType(n) {
   return n.role === "gateway" ? "router" : (n.device_type || "unknown").toLowerCase();
-}
-
-function passesTypeFilter(dtype) {
-  const tf = state.topo.typeFilter;
-  return tf.size === 0 || tf.has(dtype);
 }
 
 function presenceLabel(n) {
@@ -962,8 +927,7 @@ function presenceTag(c) {
 function renderPresenceBar(topology) {
   const bar = document.getElementById("presence-filter-bar");
   if (!bar) return;
-  // Counts follow the device-type filter, so "PC" + presence shows PC counts.
-  const lans = (topology?.nodes || []).filter((n) => n.role === "lan" && passesTypeFilter(lanDeviceType(n)));
+  const lans = (topology?.nodes || []).filter((n) => n.role === "lan");
   bar.innerHTML = LAN_PRESENCE_MODES.map(([key, text, tip, dot]) => {
     const count = lans.filter((n) => passesPresence(n, key)).length;
     const active = state.topo.presence === key ? "active" : "";
@@ -976,7 +940,7 @@ function renderPresenceBar(topology) {
 
   const logEl = document.getElementById("presence-log");
   if (!logEl) return;
-  const log = state.topo.presenceLog.filter((e) => passesTypeFilter(e.dtype)).slice(0, PRESENCE_LOG_MAX);
+  const log = state.topo.presenceLog.slice(0, PRESENCE_LOG_MAX);
   if (!log.length) {
     logEl.innerHTML =
       state.topo.presence === "all"
@@ -1001,21 +965,16 @@ function renderPresenceBar(topology) {
 function getVisibleTopology(topology) {
   const allNodes = topology?.nodes || [];
   const allLinks = topology?.links || [];
-  const { groupOutboundByApp, layers, typeFilter } = state.topo;
+  const { groupOutboundByApp, layers } = state.topo;
   const presence = state.topo.presence;
   const hideRandom = Boolean(document.getElementById("chk-hide-random")?.checked);
 
   const visibleNodes = allNodes.filter((n) => {
     if (n.role === "host") return true;
     if ((n.role === "gateway" || n.role === "lan") && !layers.lan) return false;
-    if (n.role === "gateway" && typeFilter.size > 0 && !typeFilter.has("router")) return false;
     if (n.role === "lan") {
       if (!passesPresence(n, presence)) return false;
       if (hideRandom && isRandomVendor(n.vendor)) return false;
-      if (typeFilter.size > 0) {
-        const dt = (n.device_type || "unknown").toLowerCase();
-        if (!typeFilter.has(dt)) return false;
-      }
     }
     if ((n.role === "docker_bridge" || n.role === "container") && !layers.docker) return false;
     if ((n.role === "app_egress" || n.role === "external") && !layers.outbound) return false;
@@ -1095,6 +1054,14 @@ function layoutTopology3D(nodes) {
     pos3d.set(n.id, { x: 215 + Math.cos(a) * 90, y: 20, z: 95 + Math.sin(a) * 90 });
   });
 
+  // Apply user-dragged / pinned 3D offsets
+  for (const [id, off] of state.topo.pinnedOffsets.entries()) {
+    const base = pos3d.get(id);
+    if (base && off) {
+      pos3d.set(id, { x: base.x + off.dx, y: base.y + off.dy, z: base.z + off.dz });
+    }
+  }
+
   return pos3d;
 }
 
@@ -1133,13 +1100,39 @@ function build3DRingPath(radius, yPlane, segments = 40) {
   return d + "Z";
 }
 
+function applyTopologyFocus(svg) {
+  if (!svg) return;
+  const focusId = state.topo.hoverNodeId || state.selectedNodeId;
+  const linkEls = svg.querySelectorAll(".topo-link");
+  const nodeEls = svg.querySelectorAll(".topo-node");
+  if (!focusId) {
+    linkEls.forEach((el) => el.classList.remove("dimmed"));
+    nodeEls.forEach((el) => el.classList.remove("dimmed"));
+    return;
+  }
+  const connected = new Set([focusId]);
+  linkEls.forEach((el) => {
+    const src = el.getAttribute("data-source");
+    const tgt = el.getAttribute("data-target");
+    const touches = src === focusId || tgt === focusId;
+    el.classList.toggle("dimmed", !touches);
+    if (touches) {
+      if (src) connected.add(src);
+      if (tgt) connected.add(tgt);
+    }
+  });
+  nodeEls.forEach((el) => {
+    const id = el.getAttribute("data-node-id");
+    el.classList.toggle("dimmed", !connected.has(id));
+  });
+}
+
 // renderNodeInspector() lives in device_lab.js (Device Lab inspector).
 
 function renderTopology(topology, skipInspector = false) {
   const svg = document.getElementById("topology-svg");
   if (!svg) return;
   if (!skipInspector) {
-    renderTypeFilterBar(topology);
     renderPresenceBar(topology);
   }
   const summary = topology?.summary || {};
@@ -1164,47 +1157,53 @@ function renderTopology(topology, skipInspector = false) {
   }
 
   const linkColor = {
-    uplink: "#f59e0b",
-    lan: "#38bdf8",
-    docker: "#a78bfa",
-    app_outbound: "#38bdf8",
-    socket: "#64748b",
-    inbound: "#fb923c",
-    threat: "#ef4444",
+    uplink: "#fd971f",
+    lan: "#66d9ef",
+    docker: "#ae81ff",
+    app_outbound: "#66d9ef",
+    socket: "#75715e",
+    inbound: "#fd971f",
+    threat: "#f92672",
   };
 
   const defsSvg = `
     <defs>
       <marker id="arrow-out" viewBox="0 0 10 10" refX="22" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-        <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" fill-opacity="0.85" />
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#66d9ef" fill-opacity="0.85" />
       </marker>
       <marker id="arrow-threat" viewBox="0 0 10 10" refX="22" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-        <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444" />
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#f92672" />
       </marker>
       <marker id="arrow-in" viewBox="0 0 10 10" refX="26" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-        <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb923c" />
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#fd971f" />
       </marker>
     </defs>
   `;
 
-  // Subtle 3D orbital guide rings for depth orientation
+  // Subtle 3D orbital guide rings + radar sweep around core
   const lanCount = nodes.filter((n) => n.role === "lan").length;
   const ringLanInner = state.topo.layers.lan
-    ? `<path d="${build3DRingPath(195, -135)}" fill="none" stroke="#1e2f44" stroke-width="1" stroke-dasharray="4 5" />`
+    ? `<path d="${build3DRingPath(195, -135)}" fill="none" stroke="#3b3c35" stroke-width="1" stroke-dasharray="4 5" />`
     : "";
   const ringLanOuter = state.topo.layers.lan && lanCount > 12
-    ? `<path d="${build3DRingPath(290, -161)}" fill="none" stroke="#182536" stroke-width="1" stroke-dasharray="3 6" />`
+    ? `<path d="${build3DRingPath(290, -161)}" fill="none" stroke="#31322c" stroke-width="1" stroke-dasharray="3 6" />`
     : "";
-  const ringCore = `<path d="${build3DRingPath(130, 8)}" fill="none" stroke="#18332c" stroke-width="1" stroke-dasharray="3 6" />`;
-  const ringsSvg = `<g class="topo-rings">${ringLanInner}${ringLanOuter}${ringCore}</g>`;
+  const ringCore = `<path d="${build3DRingPath(130, 8)}" fill="none" stroke="#39442a" stroke-width="1" stroke-dasharray="3 6" />`;
+  const hostP = projected.get(nodes.find((n) => n.role === "host")?.id);
+  const sweepSvg = hostP
+    ? `<g class="topo-radar-sweep" opacity="0.28"><circle cx="${hostP.x.toFixed(1)}" cy="${hostP.y.toFixed(1)}" r="${(48 * Math.max(0.6, hostP.scale)).toFixed(1)}" fill="none" stroke="#a6e22e" stroke-width="1" stroke-dasharray="18 42" /></g>`
+    : "";
+  const ringsSvg = `<g class="topo-rings">${ringLanInner}${ringLanOuter}${ringCore}${sweepSvg}</g>`;
 
   const linksSvg = links
     .map((lk) => {
       const a = projected.get(lk.source);
       const b = projected.get(lk.target);
       if (!a || !b) return "";
-      const stroke = linkColor[lk.kind] || "#334155";
-      const dash = lk.kind === "socket" || lk.kind === "app_outbound" ? `stroke-dasharray="4 3"` : "";
+      const stroke = linkColor[lk.kind] || "#49483e";
+      const isFlow = lk.kind === "uplink" || lk.kind === "app_outbound" || lk.kind === "inbound" || lk.kind === "threat";
+      const dash = !isFlow && lk.kind === "socket" ? `stroke-dasharray="4 3"` : "";
+      const flowCls = isFlow ? `class="topo-link-flow ${lk.kind === "inbound" ? "inbound" : ""}"` : "";
       const marker =
         lk.kind === "app_outbound" || lk.kind === "socket"
           ? `marker-end="url(#arrow-out)"`
@@ -1216,11 +1215,11 @@ function renderTopology(topology, skipInspector = false) {
       const avgOp = Math.min(a.opacity, b.opacity) * 0.78;
       const mx = (a.x + b.x) / 2;
       const my = (a.y + b.y) / 2;
-      const showLbl = lk.label && (lk.kind === "uplink" || state.topo.zoom >= 1.15);
+      const showLbl = lk.label && (lk.kind === "uplink" || state.topo.zoom >= 1.25);
       const lbl = showLbl
-        ? `<text x="${mx}" y="${my - 4}" fill="#94a3b8" font-size="${Math.max(8, 9 * Math.min(1.2, (a.scale + b.scale) / 2))}" text-anchor="middle" font-family="monospace">${escapeHtml(lk.label)}</text>`
+        ? `<text x="${mx}" y="${my - 4}" fill="#8f9082" font-size="${Math.max(8, 8.5 * Math.min(1.2, (a.scale + b.scale) / 2))}" text-anchor="middle" font-family="monospace">${escapeHtml(lk.label)}</text>`
         : "";
-      return `<g><line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${stroke}" stroke-width="${lk.kind === "uplink" ? 2.4 : 1.35}" stroke-opacity="${avgOp.toFixed(2)}" ${dash} ${marker} />${lbl}</g>`;
+      return `<g class="topo-link" data-source="${escapeHtml(lk.source)}" data-target="${escapeHtml(lk.target)}"><line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${stroke}" stroke-width="${lk.kind === "uplink" ? 2.1 : 1.3}" stroke-opacity="${avgOp.toFixed(2)}" ${dash} ${flowCls} ${marker} />${lbl}</g>`;
     })
     .join("");
 
@@ -1240,67 +1239,59 @@ function renderTopology(topology, skipInspector = false) {
       const portCount = (n.ports || []).length;
       const op = n.id === state.selectedNodeId ? 1.0 : p.opacity;
 
-      // Distinct hero card for THIS MACHINE (YOU)
+      // Compact, unobtrusive node for THIS MACHINE (YOU)
       if (n.role === "host") {
         const hostTextOn = showLabels && showMyLabel;
-        if (!hostTextOn) {
-          const r = 18 * s;
-          return `<g class="topo-node ${selected}" data-node-id="${escapeHtml(n.id)}" opacity="${op.toFixed(2)}">
-            <title>${escapeHtml(`THIS MACHINE (YOU): ${n.label} (${n.ip})`)}</title>
-            <circle class="node-ring" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${(r + 5).toFixed(1)}" fill="transparent" />
-            <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r.toFixed(1)}" fill="#0b1f1a" stroke="${color}" stroke-width="2.6" />
-            <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${(r * 0.45).toFixed(1)}" fill="${color}" fill-opacity="0.45" />
-          </g>`;
-        }
-        const w = 172 * s;
-        const h = 56 * s;
+        const r = 14 * s;
+        const lbl = hostTextOn
+          ? `<text class="topo-label" x="${p.x.toFixed(1)}" y="${(p.y + r + 11 * s).toFixed(1)}" fill="#a6e22e" font-size="${(9.5 * s).toFixed(1)}" font-weight="700" text-anchor="middle" font-family="monospace">YOU &middot; ${escapeHtml((n.label || "").slice(0, 14))}</text>`
+          : "";
         return `<g class="topo-node ${selected}" data-node-id="${escapeHtml(n.id)}" opacity="${op.toFixed(2)}">
-          <rect class="node-ring" x="${p.x - w / 2 - 4}" y="${p.y - h / 2 - 4}" width="${w + 8}" height="${h + 8}" rx="${12 * s}" fill="transparent" />
-          <rect x="${p.x - w / 2}" y="${p.y - h / 2}" width="${w}" height="${h}" rx="${10 * s}" fill="#0b1f1a" stroke="${color}" stroke-width="2.5" />
-          <text x="${p.x}" y="${p.y - 10 * s}" fill="#2ee59d" font-size="${9.5 * s}" font-weight="700" text-anchor="middle" font-family="monospace">&#9679; THIS MACHINE (YOU)</text>
-          <text x="${p.x}" y="${p.y + 6 * s}" fill="#ffffff" font-size="${11.5 * s}" font-weight="700" text-anchor="middle" font-family="monospace">${escapeHtml(n.label)}</text>
-          <text x="${p.x}" y="${p.y + 20 * s}" fill="#94a3b8" font-size="${9 * s}" text-anchor="middle" font-family="monospace">${escapeHtml(n.ip)} &middot; ${n.listening_count ?? 0} ports</text>
+          <title>${escapeHtml(`THIS MACHINE (YOU): ${n.label} (${n.ip}) · ${n.listening_count ?? 0} listening ports`)}</title>
+          <circle class="node-ring" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${(r + 10).toFixed(1)}" fill="transparent" />
+          <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r.toFixed(1)}" fill="#1e1f1c" stroke="#a6e22e" stroke-width="2.2" />
+          <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${(r * 0.42).toFixed(1)}" fill="#a6e22e" fill-opacity="0.7" />
+          ${lbl}
         </g>`;
       }
 
-      // Distinct card for ROUTER / GATEWAY
+      // Compact, unobtrusive diamond node for ROUTER / GATEWAY
       if (n.role === "gateway") {
-        if (!showLabels) {
-          const r = 16 * s;
-          return `<g class="topo-node ${selected}" data-node-id="${escapeHtml(n.id)}" opacity="${op.toFixed(2)}">
-            <title>${escapeHtml(`ROUTER / GATEWAY: ${n.ip}`)}</title>
-            <circle class="node-ring" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${(r + 5).toFixed(1)}" fill="transparent" />
-            <rect x="${(p.x - r).toFixed(1)}" y="${(p.y - r).toFixed(1)}" width="${(r * 2).toFixed(1)}" height="${(r * 2).toFixed(1)}" rx="${6 * s}" fill="#1e170a" stroke="${color}" stroke-width="2.4" />
-          </g>`;
-        }
-        const w = 160 * s;
-        const h = 48 * s;
+        const r = 13 * s;
+        const pts = `${p.x.toFixed(1)},${(p.y - r).toFixed(1)} ${(p.x + r).toFixed(1)},${p.y.toFixed(1)} ${p.x.toFixed(1)},${(p.y + r).toFixed(1)} ${(p.x - r).toFixed(1)},${p.y.toFixed(1)}`;
+        const lbl = showLabels
+          ? `<text class="topo-label" x="${p.x.toFixed(1)}" y="${(p.y + r + 11 * s).toFixed(1)}" fill="#fd971f" font-size="${(9 * s).toFixed(1)}" font-weight="700" text-anchor="middle" font-family="monospace">GW &middot; ${escapeHtml(n.ip)}</text>`
+          : "";
         return `<g class="topo-node ${selected}" data-node-id="${escapeHtml(n.id)}" opacity="${op.toFixed(2)}">
-          <rect class="node-ring" x="${p.x - w / 2 - 4}" y="${p.y - h / 2 - 4}" width="${w + 8}" height="${h + 8}" rx="${10 * s}" fill="transparent" />
-          <rect x="${p.x - w / 2}" y="${p.y - h / 2}" width="${w}" height="${h}" rx="${8 * s}" fill="#1e170a" stroke="${color}" stroke-width="2.4" />
-          <text x="${p.x}" y="${p.y - 8 * s}" fill="#f59e0b" font-size="${9.5 * s}" font-weight="700" text-anchor="middle" font-family="monospace">ROUTER / GATEWAY</text>
-          <text x="${p.x}" y="${p.y + 7 * s}" fill="#ffffff" font-size="${11 * s}" font-weight="700" text-anchor="middle" font-family="monospace">${escapeHtml(n.ip)}</text>
-          <text x="${p.x}" y="${p.y + 18 * s}" fill="#94a3b8" font-size="${8.5 * s}" text-anchor="middle" font-family="monospace">${escapeHtml(n.iface || "uplink")}</text>
+          <title>${escapeHtml(`ROUTER / GATEWAY: ${n.ip} (${n.iface || "uplink"})`)}</title>
+          <circle class="node-ring" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${(r + 10).toFixed(1)}" fill="transparent" />
+          <polygon points="${pts}" fill="#27241a" stroke="#fd971f" stroke-width="2.1" />
+          <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${(r * 0.3).toFixed(1)}" fill="#fd971f" />
+          ${lbl}
         </g>`;
       }
 
-      // Outbound App pill (chrome, firefox, etc.)
+      // Compact, unobtrusive dot node for Outbound App (chrome, firefox, etc.)
       if (n.role === "app_egress") {
-        if (!showLabels) {
-          const r = 13 * s;
-          return `<g class="topo-node ${selected}" data-node-id="${escapeHtml(n.id)}" opacity="${op.toFixed(2)}">
-            <title>${escapeHtml(`${n.label} -> ${n.peer_count} remote IP(s)`)}</title>
-            <circle class="node-ring" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${(r + 4).toFixed(1)}" fill="transparent" />
-            <rect x="${(p.x - r).toFixed(1)}" y="${(p.y - r * 0.8).toFixed(1)}" width="${(r * 2).toFixed(1)}" height="${(r * 1.6).toFixed(1)}" rx="${5 * s}" fill="#0f1824" stroke="#38bdf8" stroke-width="1.8" />
-          </g>`;
-        }
-        const w = 118 * s;
-        const h = 38 * s;
+        const r = 12 * s;
+        const peerBadge = n.peer_count
+          ? `<g transform="translate(${(p.x + r - 2).toFixed(1)}, ${(p.y - r + 2).toFixed(1)})"><circle r="${(7 * s).toFixed(1)}" fill="#0b0f14" stroke="#38bdf8" stroke-width="1.2"/><text y="${(2.8 * s).toFixed(1)}" fill="#38bdf8" font-size="${(8 * s).toFixed(1)}" text-anchor="middle" font-family="monospace">${n.peer_count}</text></g>`
+          : "";
+        const lbl = showLabels
+          ? `<text class="topo-label" x="${p.x.toFixed(1)}" y="${(p.y + r + 11 * s).toFixed(1)}" fill="#e2e8f0" font-size="${(9.5 * s).toFixed(1)}" font-weight="600" text-anchor="middle" font-family="monospace">${escapeHtml((n.label || "").slice(0, 16))}</text>`
+          : "";
+        const wantsAppSub = showLabels && (showDetail || n.id === state.selectedNodeId);
+        const subLbl = wantsAppSub
+          ? `<text class="topo-label" x="${p.x.toFixed(1)}" y="${(p.y + r + 21 * s).toFixed(1)}" fill="#38bdf8" font-size="${(8 * s).toFixed(1)}" text-anchor="middle" font-family="monospace">OUT &rarr; ${n.peer_count} IP(s)</text>`
+          : "";
         return `<g class="topo-node ${selected}" data-node-id="${escapeHtml(n.id)}" opacity="${op.toFixed(2)}">
-          <rect class="node-ring" x="${p.x - w / 2 - 3}" y="${p.y - h / 2 - 3}" width="${w + 6}" height="${h + 6}" rx="${9 * s}" fill="transparent" />
-          <rect x="${p.x - w / 2}" y="${p.y - h / 2}" width="${w}" height="${h}" rx="${7 * s}" fill="#0f1824" stroke="#38bdf8" stroke-width="1.6" />
-          <text x="${p.x}" y="${p.y - 2 * s}" fill="#e2e8f0" font-size="${10 * s}" font-weight="700" text-anchor="middle" font-family="monospace">${escapeHtml(n.label.slice(0, 14))}</text>
-          <text x="${p.x}" y="${p.y + 11 * s}" fill="#38bdf8" font-size="${8.5 * s}" text-anchor="middle" font-family="monospace">OUT &rarr; ${n.peer_count} IP(s)</text>
+          <title>${escapeHtml(`${n.label} -> ${n.peer_count} remote IP(s)`)}</title>
+          <circle class="node-ring" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${(r + 10).toFixed(1)}" fill="transparent" />
+          <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r.toFixed(1)}" fill="#0f1824" stroke="#38bdf8" stroke-width="2" />
+          <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${Math.max(3, r - 6).toFixed(1)}" fill="#38bdf8" fill-opacity="0.35" />
+          ${peerBadge}
+          ${lbl}
+          ${subLbl}
         </g>`;
       }
 
@@ -1339,13 +1330,14 @@ function renderTopology(topology, skipInspector = false) {
         <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r.toFixed(1)}" fill="#0e1621" stroke="${nodeColor}" stroke-width="2" />
         <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${Math.max(3, r - 6).toFixed(1)}" fill="${nodeColor}" fill-opacity="0.28" />
         ${badge}
-        ${showLabels ? `<text x="${p.x.toFixed(1)}" y="${(p.y + r + 11 * s).toFixed(1)}" fill="#dce6f2" font-size="${(9.5 * s).toFixed(1)}" font-weight="600" text-anchor="middle" font-family="monospace">${escapeHtml(shortLabel)}</text>` : ""}
-        ${sub ? `<text x="${p.x.toFixed(1)}" y="${(p.y + r + 21 * s).toFixed(1)}" fill="${n.role === "threat" ? "#ef4444" : "#7f91a8"}" font-size="${(8 * s).toFixed(1)}" text-anchor="middle" font-family="monospace">${escapeHtml(sub)}</text>` : ""}
+        ${showLabels ? `<text class="topo-label" x="${p.x.toFixed(1)}" y="${(p.y + r + 11 * s).toFixed(1)}" fill="#dce6f2" font-size="${(9.5 * s).toFixed(1)}" font-weight="600" text-anchor="middle" font-family="monospace">${escapeHtml(shortLabel)}</text>` : ""}
+        ${sub ? `<text class="topo-label" x="${p.x.toFixed(1)}" y="${(p.y + r + 21 * s).toFixed(1)}" fill="${n.role === "threat" ? "#ef4444" : "#7f91a8"}" font-size="${(8 * s).toFixed(1)}" text-anchor="middle" font-family="monospace">${escapeHtml(sub)}</text>` : ""}
       </g>`;
     })
     .join("");
 
   svg.innerHTML = defsSvg + ringsSvg + linksSvg + nodesSvg;
+  applyTopologyFocus(svg);
   if (!skipInspector) {
     renderNodeInspector(topology);
   }
@@ -1358,19 +1350,123 @@ function bindTopologyInteractions() {
 
   svg.addEventListener("contextmenu", (e) => e.preventDefault());
 
+  const stopInertia = () => {
+    if (state.topo.inertiaRaf) {
+      cancelAnimationFrame(state.topo.inertiaRaf);
+      state.topo.inertiaRaf = null;
+    }
+    state.topo.velYaw = 0;
+    state.topo.velPitch = 0;
+  };
+
+  const startInertia = () => {
+    const step = () => {
+      if (state.topo.dragging) return;
+      state.topo.velYaw *= 0.9;
+      state.topo.velPitch *= 0.9;
+      if (Math.abs(state.topo.velYaw) < 0.0004 && Math.abs(state.topo.velPitch) < 0.0004) {
+        state.topo.inertiaRaf = null;
+        return;
+      }
+      state.topo.yaw += state.topo.velYaw;
+      state.topo.pitch = Math.max(-1.35, Math.min(1.35, state.topo.pitch + state.topo.velPitch));
+      if (state.latest?.topology) renderTopology(state.latest.topology, true);
+      state.topo.inertiaRaf = requestAnimationFrame(step);
+    };
+    state.topo.inertiaRaf = requestAnimationFrame(step);
+  };
+
+  // Convert screen-space drag (dx, dy) into 3D world-space delta so pulling a node follows the cursor
+  const unprojectDelta = (dxScreen, dyScreen, nodeScale) => {
+    const rect = svg.getBoundingClientRect();
+    const vbW = 980;
+    const vbH = 504;
+    const svgDx = dxScreen * (vbW / Math.max(1, rect.width));
+    const svgDy = dyScreen * (vbH / Math.max(1, rect.height));
+    const invS = 1 / Math.max(0.25, nodeScale || state.topo.zoom);
+    const vx = svgDx * invS;
+    const vy = svgDy * invS;
+
+    const { yaw, pitch } = state.topo;
+    const cosY = Math.cos(yaw);
+    const sinY = Math.sin(yaw);
+    const cosX = Math.cos(pitch);
+    const sinX = Math.sin(pitch);
+
+    // Inverse of pitch (around X), then inverse of yaw (around Y) with vz = 0
+    const y1 = vy * cosX;
+    const z1 = -vy * sinX;
+    return {
+      dx: vx * cosY + z1 * sinY,
+      dy: y1,
+      dz: -vx * sinY + z1 * cosY,
+    };
+  };
+
+  svg.addEventListener("pointerover", (e) => {
+    if (state.topo.dragging) return;
+    const nodeId = e.target.closest?.(".topo-node")?.getAttribute("data-node-id") || null;
+    if (nodeId !== state.topo.hoverNodeId) {
+      state.topo.hoverNodeId = nodeId;
+      applyTopologyFocus(svg);
+    }
+  });
+  svg.addEventListener("pointerleave", () => {
+    if (state.topo.hoverNodeId) {
+      state.topo.hoverNodeId = null;
+      applyTopologyFocus(svg);
+    }
+  });
+
+  const activePointers = new Map();
+  let lastPinchDist = null;
+  const pinchDist = () => {
+    const pts = Array.from(activePointers.values());
+    if (pts.length < 2) return 0;
+    return Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+  };
+
   svg.addEventListener("pointerdown", (e) => {
-    // Remember which node was pressed BEFORE capturing the pointer: once captured,
-    // pointerup's target is the <svg> itself, so closest(".topo-node") would be null.
-    state.topo.downNodeId = e.target.closest(".topo-node")?.getAttribute("data-node-id") || null;
+    stopInertia();
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (activePointers.size === 2) {
+      state.topo.dragging = true;
+      state.topo.moved = true;
+      state.topo.dragMode = "pinch";
+      state.topo.dragNodeId = null;
+      lastPinchDist = pinchDist();
+      try { svg.setPointerCapture(e.pointerId); } catch {}
+      return;
+    }
+    const hitNodeId = e.target.closest(".topo-node")?.getAttribute("data-node-id") || null;
+    state.topo.downNodeId = hitNodeId;
     state.topo.dragging = true;
     state.topo.moved = false;
-    state.topo.dragMode = e.shiftKey || e.button === 2 ? "pan" : "rotate";
+    if (hitNodeId && e.button === 0 && !e.shiftKey) {
+      state.topo.dragMode = "node";
+      state.topo.dragNodeId = hitNodeId;
+    } else {
+      state.topo.dragMode = e.shiftKey || e.button === 2 ? "pan" : "rotate";
+      state.topo.dragNodeId = null;
+    }
     state.topo.lastX = e.clientX;
     state.topo.lastY = e.clientY;
     svg.setPointerCapture(e.pointerId);
   });
 
   svg.addEventListener("pointermove", (e) => {
+    if (activePointers.has(e.pointerId)) {
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+    if (activePointers.size === 2 && state.topo.dragMode === "pinch") {
+      const dist = pinchDist();
+      if (lastPinchDist && dist > 0) {
+        state.topo.zoom = Math.max(0.35, Math.min(3.5, state.topo.zoom * (dist / lastPinchDist)));
+        lastPinchDist = dist;
+        if (state.latest?.topology) renderTopology(state.latest.topology, true);
+      }
+      return;
+    }
     if (!state.topo.dragging) return;
     const dx = e.clientX - state.topo.lastX;
     const dy = e.clientY - state.topo.lastY;
@@ -1378,19 +1474,42 @@ function bindTopologyInteractions() {
     state.topo.lastX = e.clientX;
     state.topo.lastY = e.clientY;
 
-    if (state.topo.dragMode === "pan") {
+    if (state.topo.dragMode === "node" && state.topo.dragNodeId) {
+      const curOff = state.topo.pinnedOffsets.get(state.topo.dragNodeId) || { dx: 0, dy: 0, dz: 0 };
+      const d3 = unprojectDelta(dx, dy, state.topo.zoom);
+      state.topo.pinnedOffsets.set(state.topo.dragNodeId, {
+        dx: curOff.dx + d3.dx,
+        dy: curOff.dy + d3.dy,
+        dz: curOff.dz + d3.dz,
+      });
+    } else if (state.topo.dragMode === "pan") {
       state.topo.panX += dx;
       state.topo.panY += dy;
     } else {
-      state.topo.yaw += dx * 0.008;
-      state.topo.pitch = Math.max(-1.25, Math.min(1.25, state.topo.pitch + dy * 0.007));
+      const dYaw = dx * 0.007;
+      const dPitch = -dy * 0.006; // natural grab-and-tilt direction
+      state.topo.yaw += dYaw;
+      state.topo.pitch = Math.max(-1.35, Math.min(1.35, state.topo.pitch + dPitch));
+      state.topo.velYaw = dYaw * 0.65;
+      state.topo.velPitch = dPitch * 0.65;
     }
     if (state.latest?.topology) renderTopology(state.latest.topology, true);
   });
 
-  svg.addEventListener("pointerup", (e) => {
+  const handlePointerEnd = (e) => {
+    activePointers.delete(e.pointerId);
+    if (activePointers.size < 2) lastPinchDist = null;
+    if (activePointers.size > 0 && state.topo.dragMode === "pinch") {
+      const rem = Array.from(activePointers.values())[0];
+      state.topo.dragMode = "rotate";
+      state.topo.lastX = rem.x;
+      state.topo.lastY = rem.y;
+      return;
+    }
     const wasMoved = state.topo.moved;
+    const mode = state.topo.dragMode;
     state.topo.dragging = false;
+    state.topo.dragNodeId = null;
     try {
       svg.releasePointerCapture(e.pointerId);
     } catch {}
@@ -1398,17 +1517,43 @@ function bindTopologyInteractions() {
       const nodeId = state.topo.downNodeId || e.target.closest?.(".topo-node")?.getAttribute("data-node-id");
       state.topo.downNodeId = null;
       if (nodeId) labSelectNode(nodeId, false);
-    } else if (state.latest?.topology) {
-      renderTopology(state.latest.topology);
+    } else {
+      if (mode === "rotate") startInertia();
+      if (state.latest?.topology) renderTopology(state.latest.topology);
     }
+  };
+  svg.addEventListener("pointerup", handlePointerEnd);
+  svg.addEventListener("pointercancel", handlePointerEnd);
+
+  svg.addEventListener("dblclick", (e) => {
+    const hitNodeId = e.target.closest?.(".topo-node")?.getAttribute("data-node-id");
+    if (hitNodeId) {
+      state.topo.pinnedOffsets.delete(hitNodeId);
+    } else {
+      state.topo.yaw = -0.32;
+      state.topo.pitch = 0.34;
+      state.topo.zoom = 1.0;
+      state.topo.panX = 0;
+      state.topo.panY = 0;
+      state.topo.pinnedOffsets.clear();
+    }
+    if (state.latest?.topology) renderTopology(state.latest.topology);
   });
 
   svg.addEventListener(
     "wheel",
     (e) => {
       e.preventDefault();
+      const rect = svg.getBoundingClientRect();
+      const mx = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 980;
+      const my = ((e.clientY - rect.top) / Math.max(1, rect.height)) * 504;
+      const oldZoom = state.topo.zoom;
       const factor = e.deltaY < 0 ? 1.1 : 0.9;
-      state.topo.zoom = Math.max(0.45, Math.min(3.5, state.topo.zoom * factor));
+      const newZoom = Math.max(0.45, Math.min(3.5, oldZoom * factor));
+      const ratio = newZoom / oldZoom;
+      state.topo.panX = mx - 490 - (mx - 490 - state.topo.panX) * ratio;
+      state.topo.panY = my - 252 - (my - 252 - state.topo.panY) * ratio;
+      state.topo.zoom = newZoom;
       if (state.latest?.topology) renderTopology(state.latest.topology, true);
     },
     { passive: false }
@@ -1518,6 +1663,20 @@ window.toggleLanSelect = function (ip, checked) {
   else state.selectedLanIps.delete(ip);
   updateSelectedLanCount();
 };
+
+function jumpToProcess(procLabel) {
+  if (!procLabel || procLabel === "-") return;
+  const pidMatch = String(procLabel).match(/(\d{2,})/);
+  const query = pidMatch ? pidMatch[1] : String(procLabel).split(/[\s(/]/)[0];
+  document.querySelector('.tab[data-tab="system"]')?.click();
+  const filterEl = document.getElementById("proc-filter");
+  if (filterEl) {
+    filterEl.value = query;
+    if (state.latest) renderSystem(state.latest);
+    filterEl.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+}
+window.jumpToProcess = jumpToProcess;
 
 function renderNetwork(data) {
   trackPresence(data);
@@ -1637,16 +1796,20 @@ function renderNetwork(data) {
         ? `Showing ${shown} of ${total} sockets — highlights unusual outbound C2/reverse-shell ports`
         : `Highlights unusual outbound C2/reverse-shell ports (${shown} active)`;
   }
+
   document.getElementById("listen-tbody").innerHTML = (sock.listening || [])
     .map((l) => {
       const exp = l.exposed_all_interfaces
         ? `<span class="badge badge-amber">ALL INTERFACES</span>`
         : `<span class="badge badge-green">LOCAL ONLY</span>`;
+      const procHtml = l.process
+        ? `<span class="link-proc" onclick="jumpToProcess('${escapeHtml(l.process)}')" title="Jump to process in System & GPU">${escapeHtml(l.process)}</span>`
+        : "-";
       return `<tr>
         <td>${escapeHtml(l.proto)}</td>
         <td>${escapeHtml(l.local_ip)}</td>
-        <td><b>${escapeHtml(l.local_port)}</b></td>
-        <td>${escapeHtml(l.process || "-")}</td>
+        <td class="num"><b>${escapeHtml(l.local_port)}</b></td>
+        <td>${procHtml}</td>
         <td>${exp}</td>
       </tr>`;
     })
@@ -1665,14 +1828,17 @@ function renderNetwork(data) {
         ? `<button class="btn btn-sm btn-red" onclick="actorAction('${escapeHtml(peer)}','ban')">Ban</button>
            <button class="btn btn-sm" onclick="actorAction('${escapeHtml(peer)}','allowlist')">Allow</button>`
         : `<span class="muted">-</span>`;
+      const procHtml = c.process
+        ? `<span class="link-proc" onclick="jumpToProcess('${escapeHtml(c.process)}')" title="Jump to process in System & GPU">${escapeHtml(c.process)}</span>`
+        : "-";
       return `<tr>
         <td>${dirBadge}</td>
         <td>${escapeHtml(c.proto)}</td>
         <td>${escapeHtml(c.state)}</td>
         <td>${escapeHtml(c.local)}</td>
         <td>${escapeHtml(c.peer_ip)}</td>
-        <td>${escapeHtml(c.peer_port)}</td>
-        <td>${escapeHtml(c.process || "-")}</td>
+        <td class="num">${escapeHtml(c.peer_port)}</td>
+        <td>${procHtml}</td>
         <td>${flag}</td>
         <td class="row-gap">${actions}</td>
       </tr>`;
@@ -2043,6 +2209,10 @@ function bindEvents() {
     });
   });
 
+  document.getElementById("hud-zoom-in")?.addEventListener("click", () => document.getElementById("btn-zoom-in")?.click());
+  document.getElementById("hud-zoom-out")?.addEventListener("click", () => document.getElementById("btn-zoom-out")?.click());
+  document.getElementById("hud-topo-reset")?.addEventListener("click", () => document.getElementById("btn-topo-reset")?.click());
+
   document.getElementById("btn-zoom-in").addEventListener("click", () => {
     state.topo.zoom = Math.min(3.5, state.topo.zoom * 1.22);
     rerenderTopo();
@@ -2064,6 +2234,7 @@ function bindEvents() {
     state.topo.zoom = 1.0;
     state.topo.panX = 0;
     state.topo.panY = 0;
+    state.topo.pinnedOffsets.clear();
     rerenderTopo();
   });
   document.getElementById("btn-topo-spin").addEventListener("click", (e) => {
@@ -2561,11 +2732,21 @@ function bindEvents() {
       return;
     }
     if (e.key === "Escape") {
+      let closedAny = false;
       ["explain-modal", "guide-modal", "tools-modal", "report-modal", "cmd-palette"].forEach((id) => {
-        document.getElementById(id)?.classList.add("hidden");
+        const el = document.getElementById(id);
+        if (el && !el.classList.contains("hidden")) {
+          el.classList.add("hidden");
+          closedAny = true;
+        }
       });
       document.getElementById("scans-dropdown")?.classList.add("hidden");
       document.querySelectorAll(".row-action-menu").forEach((m) => m.classList.add("hidden"));
+      if (!closedAny && state.selectedNodeId) {
+        state.selectedNodeId = null;
+        state.topo.hoverNodeId = null;
+        applyTopologyFocus(document.getElementById("topology-svg"));
+      }
       return;
     }
     const tag = (document.activeElement?.tagName || "").toLowerCase();
@@ -2578,6 +2759,25 @@ function bindEvents() {
       const target = tabs[Number(e.key) - 1];
       if (target) target.click();
     }
+  });
+
+  // Mobile-native stacked table cards: auto-sync data-label from <thead>
+  document.querySelectorAll("table").forEach((tbl) => {
+    const headers = Array.from(tbl.querySelectorAll("thead th")).map((th) => (th.textContent || "").trim());
+    const tbody = tbl.querySelector("tbody");
+    if (!tbody || !headers.length) return;
+    tbl.classList.add("mobile-cards");
+    const syncLabels = () => {
+      tbody.querySelectorAll("tr").forEach((tr) => {
+        Array.from(tr.children).forEach((td, i) => {
+          if (!td.hasAttribute("colspan")) {
+            td.setAttribute("data-label", headers[i] || "");
+          }
+        });
+      });
+    };
+    syncLabels();
+    new MutationObserver(syncLabels).observe(tbody, { childList: true });
   });
 
   // Sortable table headers
@@ -2602,6 +2802,278 @@ function bindEvents() {
       });
       trs.forEach((tr) => tbody.appendChild(tr));
     });
+  });
+
+  bindExtendedModules();
+}
+
+function bindExtendedModules() {
+  const byId = (id) => document.getElementById(id);
+
+  // Host Guard: SSH/Sudo
+  byId("btn-host-auth")?.addEventListener("click", async () => {
+    const el = byId("host-auth-summary");
+    if (el) el.textContent = "Scanning auth logs...";
+    try {
+      const data = await apiFetch("/api/host/auth-logs?ingest=true");
+      const ips = (data.failed_ssh_ips || []).slice(0, 5)
+        .map((x) => `${x.ip} (${x.count} fails)`).join(", ");
+      if (el) {
+        el.innerHTML = `Source: ${escapeHtml(data.source)} | SSH fails: <b>${data.total_ssh_failures || 0}</b>` +
+          (ips ? `<br>Top IPs: ${escapeHtml(ips)}` : "<br>No SSH brute-force activity.");
+      }
+    } catch (e) {
+      if (el) el.textContent = `Error: ${e.message}`;
+    }
+  });
+
+  // Host Guard: Baseline Drift
+  byId("btn-host-drift")?.addEventListener("click", async () => {
+    const el = byId("host-drift-summary");
+    if (el) el.textContent = "Checking drift...";
+    try {
+      const data = await apiFetch("/api/host/drift");
+      if (!data.has_baseline) {
+        if (el) el.textContent = "No drift baseline saved yet. Click 'Save Drift Baseline'.";
+        return;
+      }
+      const d = data.diff || {};
+      if (!d.has_drift) {
+        if (el) el.innerHTML = "<span style='color:var(--green)'>OK — No drift from baseline.</span>";
+      } else {
+        if (el) {
+          el.innerHTML = `<span style='color:var(--amber)'>Drift detected:</span> ` +
+            `+${(d.added_ports || []).length} ports, +${(d.added_services || []).length} services, ` +
+            `${(d.changed_authorized_keys || []).length} SSH key changes`;
+        }
+      }
+    } catch (e) {
+      if (el) el.textContent = `Error: ${e.message}`;
+    }
+  });
+
+  byId("btn-host-drift-save")?.addEventListener("click", async () => {
+    const el = byId("host-drift-summary");
+    try {
+      const res = await apiFetch("/api/host/drift/baseline", { method: "POST" });
+      if (el) el.textContent = `Baseline saved (${(res.baseline?.listening_ports || []).length} ports, ${(res.baseline?.systemd_services || []).length} services).`;
+    } catch (e) {
+      if (el) el.textContent = `Error: ${e.message}`;
+    }
+  });
+
+  // Host Guard: FIM
+  byId("btn-host-fim")?.addEventListener("click", async () => {
+    const el = byId("host-fim-summary");
+    if (el) el.textContent = "Checking file integrity...";
+    try {
+      const data = await apiFetch("/api/host/fim");
+      if (!data.has_baseline) {
+        if (el) el.textContent = "No FIM baseline saved yet. Click 'Save FIM Baseline'.";
+        return;
+      }
+      const d = data.diff || {};
+      if (!d.has_changes) {
+        if (el) el.innerHTML = `<span style='color:var(--green)'>OK — ${(data.paths || []).length} watched files intact.</span>`;
+      } else {
+        const mods = (d.modified || []).map((m) => m.path).join(", ");
+        if (el) el.innerHTML = `<span style='color:var(--red)'>Changed:</span> ${escapeHtml(mods || "files added/removed")}`;
+      }
+    } catch (e) {
+      if (el) el.textContent = `Error: ${e.message}`;
+    }
+  });
+
+  byId("btn-host-fim-save")?.addEventListener("click", async () => {
+    const el = byId("host-fim-summary");
+    try {
+      const res = await apiFetch("/api/host/fim/baseline", { method: "POST", body: JSON.stringify({}) });
+      if (el) el.textContent = `FIM baseline saved (${res.count || 0} paths hashed).`;
+    } catch (e) {
+      if (el) el.textContent = `Error: ${e.message}`;
+    }
+  });
+
+  // Multi-Host Spoke Nodes
+  byId("btn-refresh-spokes")?.addEventListener("click", async () => {
+    const el = byId("spoke-nodes-body");
+    if (!el) return;
+    try {
+      const data = await apiFetch("/api/v1/spoke/nodes");
+      const nodes = data.nodes || [];
+      if (!nodes.length) {
+        el.textContent = "No remote spoke nodes reporting yet.";
+        return;
+      }
+      el.innerHTML = nodes.map((n) =>
+        `<div style="padding:6px 0;border-bottom:1px solid var(--border);">` +
+        `<b>${escapeHtml(n.hostname || n.node_id)}</b> (${escapeHtml(n.remote_ip || "")}) — ` +
+        `CPU ${n.cpu_pct}% | RAM ${n.mem_pct}% | Disk ${n.disk_pct}% | Load ${n.load_1m} | ` +
+        `<span style="color:${n.online ? "var(--green)" : "var(--muted)"}">${n.online ? "ONLINE" : "STALE"}</span></div>`
+      ).join("");
+    } catch (e) {
+      el.textContent = `Error: ${e.message}`;
+    }
+  });
+
+  // DNS Query Visibility
+  byId("btn-dns-refresh")?.addEventListener("click", async () => {
+    const el = byId("dns-intel-body");
+    if (el) el.textContent = "Scanning DNS logs...";
+    try {
+      const data = await apiFetch("/api/network/dns");
+      const susp = (data.suspicious_queries || []).slice(0, 5)
+        .map((s) => `${escapeHtml(s.client)} -&gt; ${escapeHtml(s.domain)} (${escapeHtml(s.reason)})`).join("<br>");
+      const top = (data.top_domains || []).slice(0, 5)
+        .map((t) => `${t.domain} (${t.count})`).join(", ");
+      if (el) {
+        el.innerHTML = `Source: ${escapeHtml(data.source)} | Queries: <b>${data.total_queries || 0}</b>` +
+          (top ? `<br>Top: ${escapeHtml(top)}` : "") +
+          (susp ? `<br><span style="color:var(--amber)">Suspicious:</span><br>${susp}` : "");
+      }
+    } catch (e) {
+      if (el) el.textContent = `Error: ${e.message}`;
+    }
+  });
+
+  // TLS Cert Monitor
+  byId("btn-tls-check")?.addEventListener("click", async () => {
+    const input = byId("tls-targets-input");
+    const el = byId("tls-intel-body");
+    const targets = (input?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+    if (!targets.length) {
+      if (el) el.textContent = "Enter one or more host:port targets (comma-separated).";
+      return;
+    }
+    if (el) el.textContent = "Checking TLS certificates...";
+    try {
+      const data = await apiFetch("/api/network/tls-check", {
+        method: "POST",
+        body: JSON.stringify({ targets, save: true }),
+      });
+      if (el) {
+        el.innerHTML = (data.results || []).map((r) => {
+          const days = r.days_remaining != null ? `${r.days_remaining}d left` : (r.error || r.status);
+          const color = r.status === "ok" ? "var(--green)" : "var(--amber)";
+          return `<div><b>${escapeHtml(r.host)}:${r.port}</b> — <span style="color:${color}">${escapeHtml(r.status)}</span> (${escapeHtml(String(days))})</div>`;
+        }).join("") || "No results.";
+      }
+    } catch (e) {
+      if (el) el.textContent = `Error: ${e.message}`;
+    }
+  });
+
+  // YARA Rule Studio
+  let yaraCache = [];
+  const loadYaraRules = async () => {
+    const sel = byId("yara-rule-select");
+    const resEl = byId("yara-test-result");
+    try {
+      const data = await apiFetch("/api/yara/rules");
+      yaraCache = data.rules || [];
+      if (sel) {
+        sel.innerHTML = yaraCache.map((r) => `<option value="${escapeHtml(r.name)}">${escapeHtml(r.filename)}</option>`).join("");
+        if (yaraCache[0]) {
+          byId("yara-rule-name").value = yaraCache[0].name;
+          byId("yara-rule-source").value = yaraCache[0].source;
+        }
+      }
+      if (resEl) resEl.textContent = `Loaded ${yaraCache.length} rule(s). yara-python=${data.yara_available}`;
+    } catch (e) {
+      if (resEl) resEl.textContent = `Error: ${e.message}`;
+    }
+  };
+
+  byId("btn-yara-load")?.addEventListener("click", loadYaraRules);
+  byId("yara-rule-select")?.addEventListener("change", (e) => {
+    const r = yaraCache.find((x) => x.name === e.target.value);
+    if (r) {
+      byId("yara-rule-name").value = r.name;
+      byId("yara-rule-source").value = r.source;
+    }
+  });
+
+  byId("btn-yara-save")?.addEventListener("click", async () => {
+    const resEl = byId("yara-test-result");
+    try {
+      const name = byId("yara-rule-name")?.value || "custom_rule";
+      const source = byId("yara-rule-source")?.value || "";
+      const res = await apiFetch("/api/yara/rules", { method: "POST", body: JSON.stringify({ name, source }) });
+      if (resEl) resEl.textContent = `Saved ${res.filename}`;
+      await loadYaraRules();
+    } catch (e) {
+      if (resEl) resEl.textContent = `Error: ${e.message}`;
+    }
+  });
+
+  byId("btn-yara-test")?.addEventListener("click", async () => {
+    const resEl = byId("yara-test-result");
+    try {
+      const source = byId("yara-rule-source")?.value || "";
+      const sample_text = byId("yara-sample-input")?.value || "";
+      const res = await apiFetch("/api/yara/test", { method: "POST", body: JSON.stringify({ sample_text, source }) });
+      if (!res.ok) {
+        if (resEl) resEl.textContent = res.error || "YARA test failed";
+        return;
+      }
+      const hits = (res.matches || []).map((m) => m.rule).join(", ");
+      if (resEl) resEl.textContent = hits ? `MATCHED: ${hits}` : "No matches.";
+    } catch (e) {
+      if (resEl) resEl.textContent = `Error: ${e.message}`;
+    }
+  });
+
+  // Security Digest & Incident Bundle Export
+  byId("btn-digest-refresh")?.addEventListener("click", async () => {
+    const el = byId("digest-preview");
+    try {
+      const d = await apiFetch("/api/alerts/digest?hours=24");
+      if (el) el.textContent = d.summary_text || "Empty digest.";
+    } catch (e) {
+      if (el) el.textContent = `Error: ${e.message}`;
+    }
+  });
+
+  byId("btn-digest-send")?.addEventListener("click", async () => {
+    const el = byId("digest-preview");
+    try {
+      const d = await apiFetch("/api/alerts/digest/send?hours=24", { method: "POST" });
+      if (el) el.textContent = (d.ok ? "[Webhook Sent]\n" : `[Webhook Error: ${d.error}]\n`) + (d.digest?.summary_text || "");
+    } catch (e) {
+      if (el) el.textContent = `Error: ${e.message}`;
+    }
+  });
+
+  byId("btn-export-bundle")?.addEventListener("click", async () => {
+    const ip = (byId("export-ip-input")?.value || "").trim();
+    if (!ip) return;
+    const tok = state.token || localStorage.getItem("radar_token") || "";
+    const headers = tok ? { "X-Radar-Token": tok } : {};
+    try {
+      const res = await fetch(`/api/threats/export/${encodeURIComponent(ip)}`, {
+        headers,
+        credentials: "same-origin",
+      });
+      if (res.status === 401) {
+        document.getElementById("auth-modal")?.classList.remove("hidden");
+        throw new Error("Unauthorized");
+      }
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || errData.error || `HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `radar_incident_${ip.replace(/[^a-zA-Z0-9._-]/g, "_")}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      if (typeof showToast === "function") showToast(`Export failed: ${e.message}`, "err");
+    }
   });
 }
 

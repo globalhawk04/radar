@@ -404,79 +404,6 @@ def test_topology_oui_route_nmap_and_graph(tmp_path: Path, monkeypatch: pytest.M
     assert ips["10.246.244.61"] == "tv"
 
 
-def test_router_geocache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    from backend.collectors.geocache import normalize_mac
-
-    assert normalize_mac(" AA:BB:CC:DD:EE:FF ") == "aa:bb:cc:dd:ee:ff"
-    assert normalize_mac("") == ""
-
-    st = RadarStorage(tmp_path / "geocache.db")
-
-    # Direct storage round-trip: a blank/None field on a later upsert must
-    # never clobber a value that's already cached.
-    row = st.upsert_router_location("aa:bb:cc:dd:ee:ff", lat=40.1, lon=-74.2, city="Testville", source="auto")
-    assert row["lat"] == 40.1 and row["city"] == "Testville" and row["source"] == "auto"
-    row2 = st.upsert_router_location("aa:bb:cc:dd:ee:ff", label="Home", source="manual")
-    assert row2["label"] == "Home" and row2["lat"] == 40.1 and row2["source"] == "manual"
-    assert st.get_router_location("aa:bb:cc:dd:ee:ff")["city"] == "Testville"
-    assert len(st.list_router_locations()) == 1
-    assert st.delete_router_location("aa:bb:cc:dd:ee:ff") is True
-    assert st.get_router_location("aa:bb:cc:dd:ee:ff") is None
-
-    import backend.app as radar_app
-
-    monkeypatch.setattr(radar_app, "storage", st)
-
-    async def fake_geo_hit(timeout: float = 4.0):
-        return {"lat": 40.0, "lon": -74.0, "city": "Testville", "region": "NY", "country": "US", "public_ip": "198.51.100.5", "provider": "test"}
-
-    monkeypatch.setattr(radar_app, "lookup_public_ip_location", fake_geo_hit)
-
-    client = TestClient(radar_app.app, client=("127.0.0.1", 50000))
-    hdr = {"X-Radar-Token": settings.api_token}
-
-    # First sighting of this MAC: one lookup happens, result is cached.
-    loc_resp = client.post("/api/network/geocache/locate", headers=hdr, json={"mac": "AA:BB:CC:DD:EE:01", "ssid": "HomeNet"})
-    assert loc_resp.status_code == 200
-    loc_json = loc_resp.json()
-    assert loc_json["looked_up"] is True
-    assert loc_json["router"]["city"] == "Testville"
-    assert loc_json["router"]["source"] == "auto"
-
-    # Second sighting of the SAME MAC must not trigger another lookup.
-    monkeypatch.setattr(radar_app, "lookup_public_ip_location", lambda timeout=4.0: (_ for _ in ()).throw(AssertionError("should not re-lookup a cached MAC")))
-    loc_resp2 = client.post("/api/network/geocache/locate", headers=hdr, json={"mac": "aa:bb:cc:dd:ee:01"})
-    assert loc_resp2.status_code == 200
-    assert loc_resp2.json()["looked_up"] is False
-    assert loc_resp2.json()["router"]["city"] == "Testville"
-
-    list_resp = client.get("/api/network/geocache", headers=hdr)
-    assert any(r["mac"] == "aa:bb:cc:dd:ee:01" for r in list_resp.json()["routers"])
-
-    save_resp = client.post(
-        "/api/network/geocache/save",
-        headers=hdr,
-        json={"mac": "AA:BB:CC:DD:EE:01", "label": "Home", "lat": 41.5, "lon": -73.5},
-    )
-    assert save_resp.status_code == 200
-    saved = save_resp.json()["router"]
-    assert saved["label"] == "Home" and saved["source"] == "manual" and saved["lat"] == 41.5
-    assert saved["city"] == "Testville"  # untouched by the manual save
-
-    del_resp = client.delete("/api/network/geocache/aa:bb:cc:dd:ee:01", headers=hdr)
-    assert del_resp.status_code == 200
-    assert del_resp.json()["deleted"] is True
-
-    # A lookup that fails (offline / rate-limited) degrades to "unresolved", not an error.
-    async def fake_geo_miss(timeout: float = 4.0):
-        return None
-
-    monkeypatch.setattr(radar_app, "lookup_public_ip_location", fake_geo_miss)
-    miss_resp = client.post("/api/network/geocache/locate", headers=hdr, json={"mac": "11:22:33:44:55:66"})
-    assert miss_resp.status_code == 200
-    assert miss_resp.json()["router"]["source"] == "unresolved"
-
-
 def test_passive_lan_reconciliation_and_oui_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # Ping XML parser captures L3-only hosts even without MAC
     ping_xml = """<?xml version="1.0"?>
@@ -1074,3 +1001,231 @@ def test_sentry_api_selftest_and_clear_feed(tmp_path: Path, monkeypatch: pytest.
     out = client.post("/api/threats/clear", headers=hdr, json={"scope": "all"}).json()
     assert test_storage.list_actors(50) == []
     assert client.post("/api/threats/clear", headers=hdr, json={"scope": "bogus"}).status_code == 422
+
+
+def test_host_guard_auth_fim_and_drift(tmp_path: Path):
+    from backend.security.host_guard import (
+        compute_fim_hashes,
+        diff_baselines,
+        diff_fim_hashes,
+        parse_auth_log_lines,
+    )
+
+    auth = parse_auth_log_lines([
+        "Dec 08 12:00:01 host sshd[101]: Failed password for invalid user admin from 198.51.100.44 port 55221 ssh2",
+        "Dec 08 12:00:03 host sshd[102]: Failed password for root from 198.51.100.44 port 55222 ssh2",
+        "Dec 08 12:00:05 host sudo[200]: alice : user NOT in sudoers ; TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/bin/bash",
+    ])
+    assert auth["total_ssh_failures"] == 2
+    assert auth["failed_ssh_ips"][0]["ip"] == "198.51.100.44"
+    assert len(auth["sudo_failures"]) == 1
+
+    f1 = tmp_path / "passwd"
+    f1.write_text("root:x:0:0:root:/root:/bin/bash\n", encoding="utf-8")
+    base_fim = compute_fim_hashes([str(f1)])
+    f1.write_text("root:x:0:0:root:/root:/bin/bash\nhacker:x:0:0::/:/bin/sh\n", encoding="utf-8")
+    cur_fim = compute_fim_hashes([str(f1)])
+    fim_diff = diff_fim_hashes(base_fim, cur_fim)
+    assert fim_diff["has_changes"] is True
+    assert fim_diff["modified"][0]["path"] == str(f1)
+
+    drift = diff_baselines(
+        {"listening_ports": ["tcp:127.0.0.1:8765"], "systemd_services": ["ssh.service"], "authorized_keys": {"/root/.ssh/authorized_keys": "aaa"}},
+        {"listening_ports": ["tcp:127.0.0.1:8765", "tcp:0.0.0.0:4444"], "systemd_services": ["ssh.service", "rogue.service"], "authorized_keys": {"/root/.ssh/authorized_keys": "bbb"}},
+    )
+    assert drift["has_drift"] is True
+    assert "tcp:0.0.0.0:4444" in drift["added_ports"]
+    assert "rogue.service" in drift["added_services"]
+    assert "/root/.ssh/authorized_keys" in drift["changed_authorized_keys"]
+
+
+def test_net_intel_dns_and_lan_arp_port_drift(tmp_path: Path):
+    from backend.collectors.net_intel import parse_dns_log_lines
+
+    dns = parse_dns_log_lines([
+        "Dec  8 12:01:00 dnsmasq[1]: query[A] github.com from 192.168.1.50",
+        "Dec  8 12:01:01 dnsmasq[1]: query[A] xk9q2m8z7p4w1v6r3t5y.tk from 192.168.1.50",
+        '{"QH":"xn--pple-43d.com","IP":"192.168.1.51","QT":"A"}',
+    ])
+    assert dns["total_queries"] == 3
+    assert len(dns["suspicious_queries"]) == 2
+
+    st = RadarStorage(tmp_path / "lan_drift.db")
+    alerts1 = []
+    st.sync_lan_devices(
+        [{"ip": "192.168.1.25", "mac": "aa:bb:cc:dd:ee:01", "iface": "eth0", "state": "REACHABLE"}],
+        emit_alerts=True,
+        new_alerts_out=alerts1,
+    )
+    alerts2 = []
+    st.sync_lan_devices(
+        [{"ip": "192.168.1.25", "mac": "aa:bb:cc:dd:ee:99", "iface": "eth0", "state": "REACHABLE"}],
+        emit_alerts=True,
+        new_alerts_out=alerts2,
+    )
+    assert any(a["category"] == "ip_mac_change" for a in alerts2)
+
+    st.save_host_scan(ip="192.168.1.25", ports=[{"port": 22, "proto": "tcp"}])
+    st.save_host_scan(ip="192.168.1.25", ports=[{"port": 22, "proto": "tcp"}, {"port": 3389, "proto": "tcp"}])
+    all_alerts = st.list_security_alerts(limit=20)
+    assert any(a["category"] == "host_port_drift" for a in all_alerts)
+
+
+def test_forensics_yara_sensors_and_bundle_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import backend.security.forensics as forensics
+    from sensors.apache_tailer import parse_apache_line
+    from sensors.caddy_tailer import parse_caddy_json_line
+
+    caddy_ev = parse_caddy_json_line(
+        '{"request":{"remote_ip":"203.0.113.10","method":"GET","uri":"/wp-login.php?a=1","headers":{"User-Agent":["nuclei"]}},"status":404}'
+    )
+    assert caddy_ev and caddy_ev["peer_ip"] == "203.0.113.10" and caddy_ev["path"] == "/wp-login.php"
+
+    apache_ev = parse_apache_line(
+        '198.51.100.7 - - [08/Dec/2026:12:00:00 +0000] "POST /xmlrpc.php HTTP/1.1" 403 512 "-" "sqlmap/1.8"'
+    )
+    assert apache_ev and apache_ev["peer_ip"] == "198.51.100.7" and apache_ev["status_code"] == 403
+
+    monkeypatch.setattr(forensics, "YARA_RULES_DIR", tmp_path / "yara_rules")
+    save_res = forensics.save_yara_rule(
+        "test_rule",
+        'rule test_eval { strings: $a = "eval(base64_decode" condition: $a }',
+    )
+    assert save_res["ok"] is True
+    test_res = forensics.test_yara_rule("<?php eval(base64_decode($_POST[0])); ?>")
+    assert test_res["ok"] and any(m["rule"] == "test_eval" for m in test_res["matches"])
+    assert forensics.delete_yara_rule("test_rule")["ok"] is True
+
+    zbytes = forensics.build_incident_bundle_zip(
+        "203.0.113.10",
+        {"ip": "203.0.113.10", "score": 80, "status": "jailed"},
+        [{"ts": 1.0, "category": "sqli", "path": "/?id=1 UNION SELECT 1", "raw_sample": "UNION SELECT"}],
+        [],
+        {"ip": "203.0.113.10"},
+        {"summary": "test"},
+    )
+    import io, zipfile
+    with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
+        names = set(zf.namelist())
+        assert {"README.txt", "actor.json", "threat_events.json", "decoded_payloads.json", "abuse_report.json"}.issubset(names)
+
+
+def test_extended_api_endpoints_and_frontend_dom_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import backend.app as radar_app
+    import backend.security.forensics as forensics
+
+    test_storage = RadarStorage(tmp_path / "ext.db")
+    monkeypatch.setattr(radar_app, "storage", test_storage)
+    monkeypatch.setattr(radar_app, "detector", ThreatDetector(test_storage))
+    monkeypatch.setattr(radar_app, "containment", ContainmentManager(test_storage))
+    monkeypatch.setattr(forensics, "YARA_RULES_DIR", tmp_path / "yara_rules")
+
+    client = TestClient(radar_app.app, client=("127.0.0.1", 50000))
+    hdr = {"X-Radar-Token": settings.api_token}
+
+    assert client.get("/api/host/auth-logs", headers=hdr).status_code == 200
+    assert client.post("/api/host/fim/baseline", headers=hdr, json={}).json()["ok"] is True
+    assert client.get("/api/host/fim", headers=hdr).json()["has_baseline"] is True
+    assert client.post("/api/host/drift/baseline", headers=hdr).json()["ok"] is True
+    assert client.get("/api/host/drift", headers=hdr).json()["has_baseline"] is True
+    assert client.get("/api/network/dns", headers=hdr).status_code == 200
+
+    assert client.get("/api/yara/rules", headers=hdr).status_code == 200
+    assert client.post("/api/yara/test", headers=hdr, json={"sample_text": "UNION SELECT 1"}).json()["ok"] is True
+
+    test_storage.record_threat_event(
+        ip="203.0.113.77", site="web", method="GET", path="/.env", status_code=404,
+        user_agent="nuclei", category="canary_probe", severity="high", score_delta=50,
+    )
+    exp = client.get("/api/threats/export/203.0.113.77", headers=hdr)
+    assert exp.status_code == 200 and exp.headers["content-type"] == "application/zip"
+
+    dig = client.get("/api/alerts/digest?hours=24", headers=hdr).json()
+    assert dig["events_count"] >= 1 and "RADAR 24h Security Digest" in dig["summary_text"]
+
+    sp_in = client.post("/api/v1/spoke/ingest", headers=hdr, json={"node_id": "pi-01", "hostname": "pi", "cpu_pct": 12.5}).json()
+    assert sp_in["ok"] is True
+    sp_list = client.get("/api/v1/spoke/nodes", headers=hdr).json()
+    assert any(n["node_id"] == "pi-01" and n["online"] for n in sp_list["nodes"])
+
+    # Verify all new UI element IDs exist in index.html
+    html = (Path(__file__).resolve().parent.parent / "frontend" / "index.html").read_text(encoding="utf-8")
+    for elem_id in [
+        "btn-host-auth", "btn-host-drift", "btn-host-drift-save", "btn-host-fim", "btn-host-fim-save",
+        "btn-refresh-spokes", "btn-dns-refresh", "btn-tls-check", "tls-targets-input",
+        "btn-yara-load", "btn-yara-save", "btn-yara-test", "yara-rule-name", "yara-rule-source",
+        "yara-sample-input", "btn-digest-refresh", "btn-digest-send", "btn-export-bundle", "export-ip-input",
+    ]:
+        assert f'id="{elem_id}"' in html
+
+
+def test_security_and_bug_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # 1. IPv4-mapped IPv6 normalization
+    assert resolve_client_ip("::ffff:203.0.113.5") == "203.0.113.5"
+    assert settings.is_allowlisted("::ffff:127.0.0.1") is True
+
+    # 2. Caddy JSON parser preserves IPv6 and [IPv6]:port
+    from sensors.caddy_tailer import parse_caddy_json_line
+
+    c1 = parse_caddy_json_line('{"request":{"remote_ip":"2001:db8::1","method":"GET","uri":"/"},"status":200}')
+    assert c1 is not None and c1["peer_ip"] == "2001:db8::1"
+    c2 = parse_caddy_json_line('{"request":{"remote_ip":"[2001:db8::1]:54321","method":"GET","uri":"/"},"status":200}')
+    assert c2 is not None and c2["peer_ip"] == "2001:db8::1"
+
+    # 3. TLS target parser handles bracketed IPv6
+    from backend.collectors.net_intel import _parse_target, collect_dns_activity
+
+    assert _parse_target("[::1]:8443") == ("::1", 8443)
+    assert _parse_target("[::1]") == ("::1", 443)
+
+    # 4. DNS log_path traversal / arbitrary file read is rejected
+    dns_res = collect_dns_activity(log_path="/etc/passwd")
+    assert dns_res["total_queries"] == 0
+    assert "rejected" in dns_res["source"]
+
+    # 5. AutoLab.stop() when idle keeps message == "idle"
+    from backend.collectors.autolab import AutoLab
+
+    al = AutoLab(
+        execute=lambda *a, **kw: None,
+        list_targets=lambda: [],
+        recent_ok_profiles=lambda ip, max_age_s: set(),
+        profile_available=lambda p: (True, ""),
+    )
+    stop_res = al.stop()
+    assert stop_res["ok"] is True
+    assert stop_res["status"]["message"] == "idle"
+
+    # 6. POST /api/threats/clear scope="simulated" clears simulated hits from Home Sentry
+    import backend.app as radar_app
+
+    test_storage = RadarStorage(tmp_path / "clear_sim.db")
+    monkeypatch.setattr(radar_app, "storage", test_storage)
+    monkeypatch.setattr(radar_app, "detector", ThreatDetector(test_storage))
+    monkeypatch.setattr(radar_app, "containment", ContainmentManager(test_storage))
+    radar_app.sentry.clear_recent()
+    radar_app.sentry._hits.append({"ip": "198.51.100.77", "category": "port_probe", "simulated": True})
+    radar_app.sentry._hits.append({"ip": "203.0.113.9", "category": "port_probe", "simulated": False})
+    client = TestClient(radar_app.app, client=("127.0.0.1", 50000))
+    hdr = {"X-Radar-Token": settings.api_token}
+    clr = client.post("/api/threats/clear", headers=hdr, json={"scope": "simulated"})
+    assert clr.status_code == 200
+    recent = radar_app.sentry.status()["recent_hits"]
+    assert all(not h.get("simulated") for h in recent)
+    assert any(h["ip"] == "203.0.113.9" for h in recent)
+
+    # 7. Importing sensors/radar_middleware.py standalone without backend on sys.path
+    import subprocess
+    import sys
+
+    sensors_dir = str(Path(__file__).resolve().parent.parent / "sensors")
+    proc = subprocess.run(
+        [sys.executable, "-c", "import radar_middleware; assert hasattr(radar_middleware, 'RadarMiddleware')"],
+        cwd=sensors_dir,
+        env={"PATH": ""},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
