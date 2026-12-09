@@ -138,13 +138,33 @@ class HostSentry:
             "self_ips": sorted(i for i in self._self_ips if ":" not in i),
         }
 
-    def clear_recent(self) -> None:
-        self._hits.clear()
-        self._per_ip.clear()
-        self._last_probe_event.clear()
-        self._last_scan_event.clear()
-        self._inbound_seen.clear()
-        self.counters = {k: 0 for k in self.counters}
+    def clear_recent(self, simulated_only: bool = False) -> None:
+        if not simulated_only:
+            self._hits.clear()
+            self._per_ip.clear()
+            self._last_probe_event.clear()
+            self._last_scan_event.clear()
+            self._inbound_seen.clear()
+            self.counters = {k: 0 for k in self.counters}
+            return
+        sim_ips = {"198.51.100.77", "203.0.113.42"}
+        kept = []
+        removed_count = 0
+        for h in self._hits:
+            if h.get("simulated"):
+                if h.get("ip"):
+                    sim_ips.add(str(h["ip"]))
+                removed_count += 1
+            else:
+                kept.append(h)
+        self._hits = deque(kept, maxlen=200)
+        for ip in sim_ips:
+            self._per_ip.pop(ip, None)
+        for d in (self._last_probe_event, self._last_scan_event):
+            for k in [k for k in d if k in sim_ips or (isinstance(k, tuple) and k and k[0] in sim_ips)]:
+                d.pop(k, None)
+        self.counters["simulated"] = 0
+        self.counters["total"] = max(0, self.counters.get("total", 0) - removed_count)
 
     # ---------------- decoy tripwires ----------------
 
@@ -238,9 +258,14 @@ class HostSentry:
             return set()
 
     async def _watch_inbound(self) -> None:
+        last_self_ip_refresh = time.time()
         while True:
             try:
                 await asyncio.sleep(WATCH_INTERVAL_S)
+                now = time.time()
+                if now - last_self_ip_refresh >= 60.0:
+                    self._self_ips = await asyncio.to_thread(_local_ips)
+                    last_self_ip_refresh = now
                 conns = await asyncio.to_thread(psutil.net_connections, "inet")
                 exposed: Dict[int, str] = {}
                 for c in conns:

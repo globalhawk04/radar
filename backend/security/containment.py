@@ -7,7 +7,7 @@ import os
 import shutil
 import subprocess
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from backend.config import settings
 from backend.storage import RadarStorage
@@ -34,9 +34,11 @@ class ContainmentManager:
     ) -> Dict[str, Any]:
         """Apply monitor, allowlist, tarpit, jail, or ban to an IP address."""
         try:
-            addr = ipaddress.ip_address(ip)
+            addr = ipaddress.ip_address((ip or "").strip())
         except ValueError as exc:
             return {"ok": False, "error": f"invalid IP address: {exc}"}
+        if addr.version == 6 and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
 
         action = action.lower().strip()
         if action not in ("monitored", "monitor", "allowlisted", "allowlist", "tarpitted", "tarpit", "jailed", "jail", "banned", "ban"):
@@ -74,35 +76,42 @@ class ContainmentManager:
         cmd_str = ""
         mode = "software"
         success = True
+        fw_err = ""
 
         if norm_status == "banned":
             fw_res = self._nft_ban(addr, ttl_seconds)
             cmd_str = fw_res["command"]
             mode = fw_res["mode"]
             success = fw_res["success"]
+            fw_err = fw_res.get("error", "")
         elif norm_status in ("monitored", "allowlisted"):
             fw_res = self._nft_unban(addr)
             cmd_str = fw_res["command"]
             mode = fw_res["mode"]
             success = fw_res["success"]
+            fw_err = fw_res.get("error", "")
 
+        log_reason = reason if not fw_err else f"{reason} (nft error: {fw_err[:120]})"
         self.storage.record_enforcement(
             ip=str(addr),
             action=norm_status,
             mode=mode,
-            reason=reason,
+            reason=log_reason,
             ttl_seconds=ttl_seconds if expires_at else 0,
             command=cmd_str,
             success=success,
         )
 
-        return {
+        out: Dict[str, Any] = {
             "ok": True,
             "actor": actor,
             "mode": mode,
             "command": cmd_str,
             "firewall_success": success,
         }
+        if fw_err:
+            out["firewall_error"] = fw_err
+        return out
 
     def auto_enforce_recommendation(self, evaluation: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Automatically escalate actor status if auto_enforce is enabled and risk crosses threshold."""
@@ -137,12 +146,19 @@ class ContainmentManager:
             return {"mode": "dry_run", "command": elem_cmd, "success": True}
 
         if not shutil.which("nft"):
-            return {"mode": "missing_nft", "command": elem_cmd, "success": False}
+            return {"mode": "missing_nft", "command": elem_cmd, "success": False, "error": "nft binary not found"}
 
-        ok = self._ensure_nft_table() and self._run_nft(
-            ["add", "element", "inet", NFT_TABLE, set_name, "{", f"{addr}{timeout_part}", "}"]
-        )
-        return {"mode": "armed", "command": elem_cmd, "success": ok}
+        tbl_ok, tbl_err = self._ensure_nft_table()
+        if not tbl_ok:
+            return {"mode": "armed", "command": elem_cmd, "success": False, "error": tbl_err}
+
+        add_args = ["add", "element", "inet", NFT_TABLE, set_name, "{", f"{addr}{timeout_part}", "}"]
+        ok, err = self._run_nft(add_args)
+        if not ok and "file exists" in err.lower():
+            # Renew TTL cleanly by deleting the existing element and re-adding
+            self._run_nft(["delete", "element", "inet", NFT_TABLE, set_name, "{", str(addr), "}"])
+            ok, err = self._run_nft(add_args)
+        return {"mode": "armed", "command": elem_cmd, "success": ok, "error": "" if ok else err}
 
     def _nft_unban(self, addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> Dict[str, Any]:
         set_name = NFT_SET_V4 if addr.version == 4 else NFT_SET_V6
@@ -152,13 +168,15 @@ class ContainmentManager:
             return {"mode": "dry_run", "command": elem_cmd, "success": True}
 
         if not shutil.which("nft"):
-            return {"mode": "missing_nft", "command": elem_cmd, "success": False}
+            return {"mode": "missing_nft", "command": elem_cmd, "success": False, "error": "nft binary not found"}
 
         # Best-effort delete; element may not exist in nft set
-        self._run_nft(["delete", "element", "inet", NFT_TABLE, set_name, "{", str(addr), "}"])
-        return {"mode": "armed", "command": elem_cmd, "success": True}
+        ok, err = self._run_nft(["delete", "element", "inet", NFT_TABLE, set_name, "{", str(addr), "}"])
+        if not ok and "no such file or directory" in err.lower():
+            ok, err = True, ""
+        return {"mode": "armed", "command": elem_cmd, "success": True if ok else False, "error": "" if ok else err}
 
-    def _ensure_nft_table(self) -> bool:
+    def _ensure_nft_table(self) -> Tuple[bool, str]:
         ruleset = "\n".join(
             [
                 f"add table inet {NFT_TABLE}",
@@ -170,8 +188,9 @@ class ContainmentManager:
             ]
         )
         # Check if table already exists first to avoid duplicate rules
-        if self._run_nft(["list", "table", "inet", NFT_TABLE]):
-            return True
+        exists_ok, _ = self._run_nft(["list", "table", "inet", NFT_TABLE])
+        if exists_ok:
+            return True, ""
         prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
         try:
             res = subprocess.run(
@@ -182,11 +201,11 @@ class ContainmentManager:
                 timeout=4,
                 check=False,
             )
-            return res.returncode == 0
-        except Exception:
-            return False
+            return res.returncode == 0, (res.stderr or "").strip()
+        except Exception as exc:
+            return False, str(exc)
 
-    def _run_nft(self, args: List[str]) -> bool:
+    def _run_nft(self, args: List[str]) -> Tuple[bool, str]:
         prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
         try:
             res = subprocess.run(
@@ -196,6 +215,6 @@ class ContainmentManager:
                 timeout=4,
                 check=False,
             )
-            return res.returncode == 0
-        except Exception:
-            return False
+            return res.returncode == 0, (res.stderr or "").strip()
+        except Exception as exc:
+            return False, str(exc)

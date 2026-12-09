@@ -86,16 +86,20 @@ class Settings:
         self.webhook_url: str = os.environ.get("RADAR_WEBHOOK_URL", "").strip()
         self.router_lease_source: str = os.environ.get("RADAR_ROUTER_LEASE_SOURCE", "").strip()
 
-        # Router geo-cache: one-time public-IP geolocation lookup per newly-seen
-        # gateway MAC, to suggest an approximate location the operator can edit
-        # or replace. Set to 0 to go fully offline/manual (see geocache.py).
-        self.geocache_auto_lookup: bool = os.environ.get("RADAR_GEOCACHE_AUTO", "1") == "1"
+    @staticmethod
+    def _normalize_ip(ip_str: str) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+        try:
+            addr = ipaddress.ip_address((ip_str or "").strip())
+        except ValueError:
+            return None
+        if addr.version == 6 and addr.ipv4_mapped:
+            return addr.ipv4_mapped
+        return addr
 
     def is_allowlisted(self, ip_str: str) -> bool:
         """Check whether an IP falls into hard-coded or dynamic allowlist CIDRs."""
-        try:
-            addr = ipaddress.ip_address(ip_str)
-        except ValueError:
+        addr = self._normalize_ip(ip_str)
+        if addr is None:
             return False
         if addr.is_loopback:
             return True
@@ -109,9 +113,8 @@ class Settings:
 
     def is_trusted_proxy(self, ip_str: str) -> bool:
         """Return True if ip_str is a trusted reverse proxy allowed to set forwarding headers."""
-        try:
-            addr = ipaddress.ip_address(ip_str)
-        except ValueError:
+        addr = self._normalize_ip(ip_str)
+        if addr is None:
             return False
         for cidr in self.trusted_proxy_cidrs:
             try:

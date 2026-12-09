@@ -154,19 +154,18 @@ class RadarStorage:
                     updated_at REAL NOT NULL
                 );
 
-                CREATE TABLE IF NOT EXISTS router_locations (
-                    mac TEXT PRIMARY KEY,
-                    ssid TEXT NOT NULL DEFAULT '',
-                    label TEXT NOT NULL DEFAULT '',
-                    lat REAL,
-                    lon REAL,
-                    city TEXT NOT NULL DEFAULT '',
-                    region TEXT NOT NULL DEFAULT '',
-                    country TEXT NOT NULL DEFAULT '',
-                    source TEXT NOT NULL DEFAULT 'auto',
-                    first_seen REAL NOT NULL,
-                    last_seen REAL NOT NULL,
-                    updated_at REAL NOT NULL
+                CREATE TABLE IF NOT EXISTS spoke_nodes (
+                    node_id TEXT PRIMARY KEY,
+                    hostname TEXT NOT NULL DEFAULT '',
+                    os TEXT NOT NULL DEFAULT '',
+                    cpu_pct REAL NOT NULL DEFAULT 0,
+                    mem_pct REAL NOT NULL DEFAULT 0,
+                    disk_pct REAL NOT NULL DEFAULT 0,
+                    load_1m REAL NOT NULL DEFAULT 0,
+                    listening_ports INTEGER NOT NULL DEFAULT 0,
+                    uptime_s INTEGER NOT NULL DEFAULT 0,
+                    remote_ip TEXT NOT NULL DEFAULT '',
+                    last_seen REAL NOT NULL
                 );
                 """
             )
@@ -625,7 +624,7 @@ class RadarStorage:
                 # Anomaly checks before upserting
                 if emit_alerts and mac and is_active:
                     known_for_ip = conn.execute(
-                        "SELECT mac, is_gateway FROM lan_devices WHERE ip = ? AND mac != '' ORDER BY last_seen DESC LIMIT 1",
+                        "SELECT mac, is_gateway, last_seen FROM lan_devices WHERE ip = ? AND mac != '' ORDER BY last_seen DESC LIMIT 1",
                         (ip,),
                     ).fetchone()
                     if known_for_ip and (is_gw or known_for_ip["is_gateway"]) and known_for_ip["mac"] != mac:
@@ -638,6 +637,19 @@ class RadarStorage:
                             subject=ip,
                             details=f"Gateway {ip} MAC changed from {known_for_ip['mac']} to {mac} (possible ARP spoof)",
                             dedupe_seconds=300,
+                        )
+                        if al and new_alerts_out is not None:
+                            new_alerts_out.append(al)
+                    elif known_for_ip and known_for_ip["mac"] != mac and (now - float(known_for_ip["last_seen"] or 0)) <= 600:
+                        al = self._insert_alert_conn(
+                            conn,
+                            now=now,
+                            source="lan",
+                            severity="high",
+                            category="ip_mac_change",
+                            subject=ip,
+                            details=f"Host {ip} MAC changed from {known_for_ip['mac']} to {mac} within 10m (possible ARP spoof or NIC swap)",
+                            dedupe_seconds=600,
                         )
                         if al and new_alerts_out is not None:
                             new_alerts_out.append(al)
@@ -791,72 +803,6 @@ class RadarStorage:
             updated = conn.execute("SELECT * FROM lan_devices WHERE ip = ? AND mac = ?", (ip, mac)).fetchone()
             return dict(updated) if updated else None
 
-    def get_router_location(self, mac: str) -> Optional[Dict[str, Any]]:
-        with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM router_locations WHERE mac = ?", (mac,)).fetchone()
-            return dict(row) if row else None
-
-    def list_router_locations(self) -> List[Dict[str, Any]]:
-        with self._lock, self._connect() as conn:
-            rows = conn.execute("SELECT * FROM router_locations ORDER BY last_seen DESC").fetchall()
-            return [dict(r) for r in rows]
-
-    def delete_router_location(self, mac: str) -> bool:
-        with self._lock, self._connect() as conn:
-            cur = conn.execute("DELETE FROM router_locations WHERE mac = ?", (mac,))
-            return cur.rowcount > 0
-
-    def upsert_router_location(
-        self,
-        mac: str,
-        *,
-        ssid: str = "",
-        label: Optional[str] = None,
-        lat: Optional[float] = None,
-        lon: Optional[float] = None,
-        city: str = "",
-        region: str = "",
-        country: str = "",
-        source: str = "auto",
-    ) -> Dict[str, Any]:
-        """Insert or merge a router's cached location. Blank/None fields never clobber
-        an existing value — only a non-empty incoming field overwrites."""
-        now = time.time()
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO router_locations(
-                    mac, ssid, label, lat, lon, city, region, country, source,
-                    first_seen, last_seen, updated_at
-                ) VALUES (:mac, :ssid, COALESCE(:label, ''), :lat, :lon, :city, :region, :country, :source, :now, :now, :now)
-                ON CONFLICT(mac) DO UPDATE SET
-                    ssid = CASE WHEN :ssid != '' THEN :ssid ELSE router_locations.ssid END,
-                    label = CASE WHEN :label IS NOT NULL AND :label != '' THEN :label ELSE router_locations.label END,
-                    lat = COALESCE(:lat, router_locations.lat),
-                    lon = COALESCE(:lon, router_locations.lon),
-                    city = CASE WHEN :city != '' THEN :city ELSE router_locations.city END,
-                    region = CASE WHEN :region != '' THEN :region ELSE router_locations.region END,
-                    country = CASE WHEN :country != '' THEN :country ELSE router_locations.country END,
-                    source = :source,
-                    last_seen = :now,
-                    updated_at = :now
-                """,
-                {
-                    "mac": mac,
-                    "ssid": (ssid or "")[:64],
-                    "label": (label[:80] if label else label),
-                    "lat": lat,
-                    "lon": lon,
-                    "city": city[:80],
-                    "region": region[:80],
-                    "country": country[:80],
-                    "source": source[:16],
-                    "now": now,
-                },
-            )
-            row = conn.execute("SELECT * FROM router_locations WHERE mac = ?", (mac,)).fetchone()
-            return dict(row)
-
     def save_host_scan(
         self,
         *,
@@ -870,6 +816,29 @@ class RadarStorage:
         now = time.time()
         ports_list = ports or []
         with self._lock, self._connect() as conn:
+            prev_row = conn.execute("SELECT ports_json FROM host_scans WHERE ip = ?", (ip,)).fetchone()
+            prev_ports = set()
+            if prev_row and prev_row["ports_json"]:
+                try:
+                    for p in json.loads(prev_row["ports_json"]):
+                        if p.get("port"):
+                            prev_ports.add(f"{p.get('proto', 'tcp')}/{p.get('port')}")
+                except Exception:
+                    pass
+            new_ports = {f"{p.get('proto', 'tcp')}/{p.get('port')}" for p in ports_list if p.get("port")}
+            if prev_row is not None and new_ports - prev_ports:
+                added = sorted(new_ports - prev_ports)
+                self._insert_alert_conn(
+                    conn,
+                    now=now,
+                    source="lan",
+                    severity="medium",
+                    category="host_port_drift",
+                    subject=ip,
+                    details=f"New open ports on {ip}: {', '.join(added[:8])}",
+                    dedupe_seconds=1800,
+                )
+
             conn.execute(
                 """
                 INSERT INTO host_scans(ip, hostname, vendor, ports_json, os_guess, scanned_at, raw_summary)
@@ -916,17 +885,43 @@ class RadarStorage:
                 return counts
             ips = list(ips or [])
             sites = list(sites or [])
-            ph_ip = ",".join("?" * len(ips)) or "''"
-            ph_site = ",".join("?" * len(sites)) or "''"
-            counts["threat_events"] = conn.execute(
-                f"DELETE FROM threat_events WHERE ip IN ({ph_ip}) OR site IN ({ph_site})", (*ips, *sites)
-            ).rowcount
-            counts["honeypot_logs"] = conn.execute(
-                f"DELETE FROM honeypot_logs WHERE ip IN ({ph_ip}) OR site IN ({ph_site})", (*ips, *sites)
-            ).rowcount
-            counts["enforcement_log"] = conn.execute(f"DELETE FROM enforcement_log WHERE ip IN ({ph_ip})", ips).rowcount
-            counts["actors"] = conn.execute(f"DELETE FROM actors WHERE ip IN ({ph_ip})", ips).rowcount
-            counts["sites"] = conn.execute(f"DELETE FROM sites WHERE site_id IN ({ph_site})", sites).rowcount
+            clauses: List[str] = []
+            params: List[Any] = []
+            if ips:
+                ph_ip = ",".join("?" * len(ips))
+                clauses.append(f"ip IN ({ph_ip})")
+                params.extend(ips)
+            if sites:
+                ph_site = ",".join("?" * len(sites))
+                clauses.append(f"site IN ({ph_site})")
+                params.extend(sites)
+            if clauses:
+                where_sql = " OR ".join(clauses)
+                counts["threat_events"] = conn.execute(
+                    f"DELETE FROM threat_events WHERE {where_sql}", params
+                ).rowcount
+                counts["honeypot_logs"] = conn.execute(
+                    f"DELETE FROM honeypot_logs WHERE {where_sql}", params
+                ).rowcount
+            else:
+                counts["threat_events"] = 0
+                counts["honeypot_logs"] = 0
+            if ips:
+                ph_ip = ",".join("?" * len(ips))
+                counts["enforcement_log"] = conn.execute(
+                    f"DELETE FROM enforcement_log WHERE ip IN ({ph_ip})", ips
+                ).rowcount
+                counts["actors"] = conn.execute(f"DELETE FROM actors WHERE ip IN ({ph_ip})", ips).rowcount
+            else:
+                counts["enforcement_log"] = 0
+                counts["actors"] = 0
+            if sites:
+                ph_site = ",".join("?" * len(sites))
+                counts["sites"] = conn.execute(
+                    f"DELETE FROM sites WHERE site_id IN ({ph_site})", sites
+                ).rowcount
+            else:
+                counts["sites"] = 0
             if include_alerts and ips:
                 n = 0
                 for ip in ips:
@@ -983,3 +978,54 @@ class RadarStorage:
         d["tags"] = json.loads(d.pop("tags_json", "[]") or "[]")
         d["intel"] = json.loads(d.pop("intel_json", "{}") or "{}")
         return d
+
+    def upsert_spoke_node(self, node: Dict[str, Any], remote_ip: str = "") -> Dict[str, Any]:
+        now = time.time()
+        node_id = str(node.get("node_id") or node.get("hostname") or "unknown")[:128]
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO spoke_nodes(
+                    node_id, hostname, os, cpu_pct, mem_pct, disk_pct, load_1m,
+                    listening_ports, uptime_s, remote_ip, last_seen
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(node_id) DO UPDATE SET
+                    hostname = excluded.hostname,
+                    os = excluded.os,
+                    cpu_pct = excluded.cpu_pct,
+                    mem_pct = excluded.mem_pct,
+                    disk_pct = excluded.disk_pct,
+                    load_1m = excluded.load_1m,
+                    listening_ports = excluded.listening_ports,
+                    uptime_s = excluded.uptime_s,
+                    remote_ip = excluded.remote_ip,
+                    last_seen = excluded.last_seen
+                """,
+                (
+                    node_id,
+                    str(node.get("hostname") or node_id)[:128],
+                    str(node.get("os") or "")[:128],
+                    float(node.get("cpu_pct") or 0),
+                    float(node.get("mem_pct") or 0),
+                    float(node.get("disk_pct") or 0),
+                    float(node.get("load_1m") or 0),
+                    int(node.get("listening_ports") or 0),
+                    int(node.get("uptime_s") or 0),
+                    remote_ip[:64],
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM spoke_nodes WHERE node_id = ?", (node_id,)).fetchone()
+            return dict(row) if row else {}
+
+    def list_spoke_nodes(self) -> List[Dict[str, Any]]:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM spoke_nodes ORDER BY last_seen DESC").fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["online"] = (now - float(d.get("last_seen") or 0)) <= 120
+                out.append(d)
+            return out

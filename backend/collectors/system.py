@@ -43,6 +43,7 @@ SHELL_OR_FETCH_CHILDREN = {
 
 SUSPICIOUS_TMP_PREFIXES = ("/tmp/", "/dev/shm/", "/var/tmp/")
 
+_PREV_NET_LOCK = threading.Lock()
 _PREV_NET = {"ts": 0.0, "bytes_sent": 0, "bytes_recv": 0}
 _HISTORY_LOCK = threading.Lock()
 _TELEMETRY_HISTORY: Deque[Dict[str, Any]] = deque(maxlen=240)
@@ -109,13 +110,14 @@ def collect_system_metrics() -> Dict[str, Any]:
     now = time.time()
     tx_rate = 0.0
     rx_rate = 0.0
-    if _PREV_NET["ts"] > 0 and now > _PREV_NET["ts"]:
-        dt = now - _PREV_NET["ts"]
-        tx_rate = round((net.bytes_sent - _PREV_NET["bytes_sent"]) / dt, 1)
-        rx_rate = round((net.bytes_recv - _PREV_NET["bytes_recv"]) / dt, 1)
-    _PREV_NET["ts"] = now
-    _PREV_NET["bytes_sent"] = net.bytes_sent
-    _PREV_NET["bytes_recv"] = net.bytes_recv
+    with _PREV_NET_LOCK:
+        if _PREV_NET["ts"] > 0 and now > _PREV_NET["ts"]:
+            dt = now - _PREV_NET["ts"]
+            tx_rate = round((net.bytes_sent - _PREV_NET["bytes_sent"]) / dt, 1)
+            rx_rate = round((net.bytes_recv - _PREV_NET["bytes_recv"]) / dt, 1)
+        _PREV_NET["ts"] = now
+        _PREV_NET["bytes_sent"] = net.bytes_sent
+        _PREV_NET["bytes_recv"] = net.bytes_recv
 
     temps: List[Dict[str, Any]] = []
     try:

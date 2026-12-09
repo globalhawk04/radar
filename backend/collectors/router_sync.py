@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import socket
 import threading
 import time
 from pathlib import Path
@@ -10,6 +12,46 @@ from typing import Any, Dict, List, Tuple
 from urllib.parse import urlparse
 
 import httpx
+
+
+_ALLOWED_LEASE_DIRS = ("/var/lib/misc", "/etc/pihole", "/var/log", "/tmp")
+
+
+def _is_safe_lan_lease_host(hostname: str) -> bool:
+    h = (hostname or "").strip().lower()
+    if not h or h in ("metadata.google.internal", "metadata"):
+        return False
+    try:
+        infos = socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        ip_str = info[4][0].split("%", 1)[0]
+        try:
+            addr = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False
+        if addr.is_link_local or not (addr.is_private or addr.is_loopback):
+            return False
+    return True
+
+
+def _is_allowed_lease_file(raw_path: str) -> bool:
+    try:
+        resolved = Path(raw_path).resolve()
+    except OSError:
+        return False
+    if resolved == Path("/etc/ethers").resolve():
+        return True
+    for base in _ALLOWED_LEASE_DIRS:
+        try:
+            if resolved.is_relative_to(Path(base).resolve()):
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 _LEASE_LOCK = threading.Lock()
@@ -118,14 +160,18 @@ def collect_router_lease_map(source: str = "", force: bool = False) -> Dict[str,
             continue
         parsed = urlparse(target)
         if parsed.scheme in ("http", "https"):
+            if not _is_safe_lan_lease_host(parsed.hostname or ""):
+                continue
             try:
-                resp = httpx.get(target, timeout=2.0)
+                resp = httpx.get(target, timeout=2.0, follow_redirects=False)
                 if resp.status_code == 200:
                     merged.update(parse_router_lease_payload(resp.text))
             except Exception:
                 pass
         else:
-            p = Path(target)
+            if not _is_allowed_lease_file(target):
+                continue
+            p = Path(target).resolve()
             if p.exists() and p.is_file():
                 try:
                     merged.update(parse_router_lease_payload(p.read_text(encoding="utf-8", errors="ignore")))

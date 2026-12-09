@@ -17,6 +17,15 @@ def _validate_webhook_url(url: str) -> Optional[str]:
     parsed = urlparse(u)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return None
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in ("metadata.google.internal", "metadata"):
+        return None
+    try:
+        addr = ipaddress.ip_address(host)
+        if addr.is_link_local:
+            return None
+    except ValueError:
+        pass
     return u
 
 

@@ -344,7 +344,7 @@ def discover_lan_hosts(target_cidr: Optional[str] = None) -> Dict[str, Any]:
                     ssdp_info=ssdp.get(ip),
                 )
 
-        return {"ok": True, "scanned_cidr": str(net), "devices": merged_devices}
+        return {"ok": True, "scanned_cidr": str(net), "scanned_cidrs": targets, "devices": merged_devices}
     except Exception as exc:
         return {"ok": False, "error": str(exc), "devices": []}
 

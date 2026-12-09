@@ -105,6 +105,8 @@ class AutoLab:
         return {"ok": True, "status": self.snapshot()}
 
     def stop(self) -> Dict[str, Any]:
+        if not self.running:
+            return {"ok": True, "status": self.snapshot()}
         self._stop = True
         self.status["message"] = "stopping after the scans currently running…"
         return {"ok": True, "status": self.snapshot()}

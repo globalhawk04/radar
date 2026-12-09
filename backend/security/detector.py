@@ -93,19 +93,32 @@ PAYLOAD_RULES: List[Tuple[str, str, int, re.Pattern[str]]] = [
 ]
 
 
+def _normalize_ip(val: str) -> str:
+    s = (val or "").strip()
+    if not s:
+        return s
+    try:
+        addr = ipaddress.ip_address(s)
+        if addr.version == 6 and addr.ipv4_mapped:
+            return str(addr.ipv4_mapped)
+        return str(addr)
+    except ValueError:
+        return s
+
+
 def resolve_client_ip(
     peer_ip: str,
     x_forwarded_for: Optional[str] = None,
     x_real_ip: Optional[str] = None,
 ) -> str:
     """Resolve true client IP while preventing X-Forwarded-For spoofing from untrusted peers."""
-    peer = (peer_ip or "127.0.0.1").strip()
+    peer = _normalize_ip(peer_ip or "127.0.0.1")
     if not settings.is_trusted_proxy(peer):
         return peer
 
     if x_forwarded_for:
         # Walk right-to-left and pick first non-trusted-proxy IP if possible, else leftmost valid IP
-        candidates = [c.strip() for c in x_forwarded_for.split(",") if c.strip()]
+        candidates = [_normalize_ip(c.strip()) for c in x_forwarded_for.split(",") if c.strip()]
         for cand in reversed(candidates):
             if _valid_ip(cand) and not settings.is_trusted_proxy(cand):
                 return cand
@@ -113,8 +126,10 @@ def resolve_client_ip(
             if _valid_ip(cand):
                 return cand
 
-    if x_real_ip and _valid_ip(x_real_ip.strip()):
-        return x_real_ip.strip()
+    if x_real_ip:
+        real_ip = _normalize_ip(x_real_ip.strip())
+        if _valid_ip(real_ip):
+            return real_ip
 
     return peer
 
@@ -188,6 +203,10 @@ class ThreatDetector:
                     findings.append(
                         ("burst_scan", "medium", 25, f"High error burst: {len(bucket)} err responses in 60s")
                     )
+                if len(self._error_buckets) > 2000:
+                    stale = [k for k, dq in self._error_buckets.items() if not dq or dq[-1] < cutoff]
+                    for k in stale:
+                        del self._error_buckets[k]
 
         self.storage.upsert_site(site, inc_events=1 if findings else 0)
 

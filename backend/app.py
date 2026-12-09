@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 
 from backend.collectors.docker_col import collect_docker_overview, get_container_logs
 from backend.collectors.fingerprint import build_device_profile, fetch_ssdp_device_info, probe_service_banners
-from backend.collectors.geocache import lookup_public_ip_location, normalize_mac
+from backend.collectors.net_intel import check_tls_targets, collect_dns_activity
 from backend.collectors.oss_tools import get_oss_tools_status, parse_suricata_eve_line, run_passive_capture, run_trivy_scan
 from backend.collectors.network import (
     collect_journal_logs,
@@ -46,6 +46,7 @@ from backend.collectors.topology import (
 from backend.config import settings
 from backend.security.containment import ContainmentManager
 from backend.security.detector import ThreatDetector, resolve_client_ip
+from backend.security.digest import build_security_digest
 from backend.security.explainer import (
     explain_actor,
     explain_alert,
@@ -56,6 +57,21 @@ from backend.security.explainer import (
     explain_threat_event,
     get_library_catalog,
     list_threat_guide,
+)
+from backend.security.forensics import (
+    build_incident_bundle_zip,
+    delete_yara_rule,
+    list_yara_rules,
+    save_yara_rule,
+    test_yara_rule,
+)
+from backend.security.host_guard import (
+    DEFAULT_FIM_PATHS,
+    collect_host_baseline,
+    compute_fim_hashes,
+    diff_baselines,
+    diff_fim_hashes,
+    scan_auth_logs,
 )
 from backend.security.sentry import DECOY_PORTS, HostSentry
 from backend.security.honeypot import handle_honeypot_request, handle_tarpit_response
@@ -244,19 +260,6 @@ class LanDeviceMetaIn(BaseModel):
     device_type: Optional[str] = Field(default=None, max_length=32)
 
 
-class RouterGeoLocateIn(BaseModel):
-    mac: str = Field(..., max_length=32)
-    ssid: Optional[str] = Field(default="", max_length=64)
-
-
-class RouterGeoSaveIn(BaseModel):
-    mac: str = Field(..., max_length=32)
-    ssid: Optional[str] = Field(default="", max_length=64)
-    label: Optional[str] = Field(default=None, max_length=80)
-    lat: Optional[float] = Field(default=None, ge=-90, le=90)
-    lon: Optional[float] = Field(default=None, ge=-180, le=180)
-
-
 class FullScanIn(BaseModel):
     cidr: Optional[str] = None
     iface: Optional[str] = Field(default=None, max_length=32)
@@ -274,7 +277,6 @@ class TrivyScanIn(BaseModel):
 
 class EveIngestIn(BaseModel):
     lines: List[str] = Field(default_factory=list, max_length=500)
-    limit: int = Field(default=12, ge=1, le=32)
 
 
 class AbuseReportSubmitIn(BaseModel):
@@ -448,7 +450,7 @@ async def network_topology():
 async def lan_scan(body: LanScanIn):
     res = await asyncio.to_thread(discover_lan_hosts, body.cidr)
     if res.get("ok"):
-        cidrs = [res["scanned_cidr"]] if res.get("scanned_cidr") else None
+        cidrs = res.get("scanned_cidrs") or ([res["scanned_cidr"]] if res.get("scanned_cidr") else None)
         new_alerts: List[Dict[str, Any]] = []
         res["devices"] = storage.sync_lan_devices(
             res.get("devices", []),
@@ -531,8 +533,10 @@ async def _run_full_scan_core(
             }
 
     scanned_cidrs: List[str] = []
-    if lan_res.get("ok") and lan_res.get("scanned_cidr"):
-        scanned_cidrs.append(lan_res["scanned_cidr"])
+    if lan_res.get("ok"):
+        for c in lan_res.get("scanned_cidrs") or ([lan_res["scanned_cidr"]] if lan_res.get("scanned_cidr") else []):
+            if c and c not in scanned_cidrs:
+                scanned_cidrs.append(c)
     if arp_res.get("ok"):
         for c in arp_res.get("scanned_cidrs") or []:
             if c and c not in scanned_cidrs:
@@ -769,64 +773,6 @@ async def update_lan_device_meta(body: LanDeviceMetaIn):
     return {"ok": True, "device": updated}
 
 
-@app.get("/api/network/geocache", dependencies=[Depends(require_auth)])
-async def list_router_geocache():
-    return {"routers": storage.list_router_locations()}
-
-
-@app.post("/api/network/geocache/locate", dependencies=[Depends(require_auth)])
-async def locate_router(body: RouterGeoLocateIn):
-    """Return this router's cached location, or make one one-time public-IP
-    geolocation lookup if it has never been seen before."""
-    mac = normalize_mac(body.mac)
-    if not mac:
-        raise HTTPException(status_code=400, detail="mac is required")
-
-    cached = storage.get_router_location(mac)
-    if cached:
-        # Already known — just refresh last_seen/ssid, no new external call.
-        return {"ok": True, "router": storage.upsert_router_location(mac, ssid=body.ssid or "", source=cached["source"]), "looked_up": False}
-
-    if not settings.geocache_auto_lookup:
-        row = storage.upsert_router_location(mac, ssid=body.ssid or "", source="unresolved")
-        return {"ok": True, "router": row, "looked_up": False, "note": "Auto geolocation is disabled (RADAR_GEOCACHE_AUTO=0); set a location manually."}
-
-    geo = await lookup_public_ip_location()
-    if not geo:
-        row = storage.upsert_router_location(mac, ssid=body.ssid or "", source="unresolved")
-        return {"ok": True, "router": row, "looked_up": True, "note": "Geolocation lookup failed (offline or rate-limited); set a location manually."}
-
-    label = ", ".join(p for p in (geo.get("city", ""), geo.get("region", "")) if p) or None
-    row = storage.upsert_router_location(
-        mac,
-        ssid=body.ssid or "",
-        lat=geo["lat"],
-        lon=geo["lon"],
-        city=geo.get("city", ""),
-        region=geo.get("region", ""),
-        country=geo.get("country", ""),
-        label=label,
-        source="auto",
-    )
-    return {"ok": True, "router": row, "looked_up": True}
-
-
-@app.post("/api/network/geocache/save", dependencies=[Depends(require_auth)])
-async def save_router_geocache(body: RouterGeoSaveIn):
-    """Manually set or correct a router's cached location."""
-    mac = normalize_mac(body.mac)
-    if not mac:
-        raise HTTPException(status_code=400, detail="mac is required")
-    row = storage.upsert_router_location(mac, ssid=body.ssid or "", label=body.label, lat=body.lat, lon=body.lon, source="manual")
-    return {"ok": True, "router": row}
-
-
-@app.delete("/api/network/geocache/{mac}", dependencies=[Depends(require_auth)])
-async def delete_router_geocache(mac: str):
-    deleted = storage.delete_router_location(normalize_mac(mac))
-    return {"ok": True, "deleted": deleted}
-
-
 # --- Phase 2: Website Sensor Ingestion & Threat Scoring ---
 
 @app.post("/api/v1/sensor/ingest", dependencies=[Depends(require_auth)])
@@ -846,7 +792,7 @@ async def ingest_sensor_event(ev: SensorEventIn):
         body_sample=ev.body_sample,
         canary_triggered=ev.canary_triggered,
     )
-    enforcement = containment.auto_enforce_recommendation(evaluation)
+    enforcement = await asyncio.to_thread(containment.auto_enforce_recommendation, evaluation)
     if enforcement and enforcement.get("actor", {}).get("status") in ("jailed", "banned"):
         st = enforcement["actor"]["status"]
         al = storage.record_security_alert(
@@ -1128,7 +1074,8 @@ async def test_webhook(body: WebhookTestIn):
 
 @app.post("/api/threats/action", dependencies=[Depends(require_auth)])
 async def actor_action(body: ActionIn):
-    res = containment.apply_action(
+    res = await asyncio.to_thread(
+        containment.apply_action,
         ip=body.ip,
         action=body.action,
         reason=body.reason,
@@ -1220,7 +1167,11 @@ def _desktop_notify(title: str, body: str, urgency: str = "normal") -> None:
     import subprocess as _sp
 
     ns = _sh.which("notify-send")
-    if not ns or not os.environ.get("DBUS_SESSION_BUS_ADDRESS") and not os.environ.get("DISPLAY"):
+    if not ns or (
+        not os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+        and not os.environ.get("DISPLAY")
+        and not os.environ.get("WAYLAND_DISPLAY")
+    ):
         return
     try:
         _sp.Popen([ns, "-a", "RADAR", "-u", urgency, title, body], stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
@@ -1250,8 +1201,9 @@ async def _on_sentry_detection(det: Dict[str, Any]) -> None:
     enforcement = None
     if not allowlisted and det["category"] != "inbound_connection":
         rec = detector._recommend_action(ip, actor)
-        enforcement = containment.auto_enforce_recommendation(
-            {"flagged": True, "ip": ip, "recommended_action": rec, "actor": actor}
+        enforcement = await asyncio.to_thread(
+            containment.auto_enforce_recommendation,
+            {"flagged": True, "ip": ip, "recommended_action": rec, "actor": actor},
         )
     sev = det["severity"] if not allowlisted else "info"
     al = storage.record_security_alert(
@@ -1338,9 +1290,11 @@ async def clear_threat_feed(body: ThreatClearIn):
     # Lift real firewall bans before forgetting them so nothing stays blocked invisibly.
     for a in targets:
         if a.get("status") == "banned" and settings.firewall_armed:
-            containment.apply_action(ip=a["ip"], action="monitor", reason="feed_cleared", ttl_seconds=0)
+            await asyncio.to_thread(
+                containment.apply_action, ip=a["ip"], action="monitor", reason="feed_cleared", ttl_seconds=0
+            )
     counts = storage.clear_threat_data(ips=ips, sites=sites, include_alerts=body.include_alerts)
-    sentry.clear_recent() if body.scope == "all" else None
+    sentry.clear_recent(simulated_only=(body.scope == "simulated"))
     return {"ok": True, "scope": body.scope, "deleted": counts}
 
 
@@ -1364,7 +1318,7 @@ async def simulate_attack():
         user_agent=ua,
         canary_triggered=canary,
     )
-    enf = containment.auto_enforce_recommendation(ev)
+    enf = await asyncio.to_thread(containment.auto_enforce_recommendation, ev)
     if (ev.get("recommended_action") == "jailed") or (enf and enf.get("actor", {}).get("status") == "jailed"):
         storage.record_honeypot_hit(
             ip=test_ip,
@@ -1403,6 +1357,252 @@ async def jail_catchall(request: Request, subpath: str):
 @app.get("/tarpit/{subpath:path}")
 async def tarpit_catchall(subpath: str):
     return await handle_tarpit_response("/" + subpath, chunks=6, delay_seconds=0.6)
+
+
+# --- Host Guard (SSH/sudo, FIM, Baseline Drift) ---
+
+class FimBaselineIn(BaseModel):
+    paths: Optional[List[str]] = None
+
+
+class TlsCheckIn(BaseModel):
+    targets: List[str] = Field(default_factory=list)
+    save: bool = False
+
+
+class YaraRuleIn(BaseModel):
+    name: str
+    source: str
+
+
+class YaraTestIn(BaseModel):
+    sample_text: str
+    source: Optional[str] = None
+
+
+class SpokeIngestIn(BaseModel):
+    node_id: str
+    hostname: str = ""
+    os: str = ""
+    cpu_pct: float = 0.0
+    mem_pct: float = 0.0
+    disk_pct: float = 0.0
+    load_1m: float = 0.0
+    listening_ports: int = 0
+    uptime_s: int = 0
+
+
+@app.get("/api/host/auth-logs", dependencies=[Depends(require_auth)])
+async def host_auth_logs(limit: int = Query(default=200, ge=20, le=1000), ingest: bool = False):
+    res = await asyncio.to_thread(scan_auth_logs, limit)
+    if ingest:
+        for entry in res.get("failed_ssh_ips", []):
+            ip = entry.get("ip")
+            cnt = int(entry.get("count") or 0)
+            if ip and cnt >= 5 and not settings.is_allowlisted(ip):
+                storage.record_threat_event(
+                    ip=ip,
+                    site="ssh-auth",
+                    method="SSH",
+                    path="/ssh-auth",
+                    status_code=401,
+                    user_agent=",".join(entry.get("users", [])[:4]),
+                    category="ssh_bruteforce",
+                    severity="high" if cnt >= 10 else "medium",
+                    score_delta=min(60, cnt * 5),
+                    details=f"{cnt} failed SSH auth attempts (users: {', '.join(entry.get('users', [])[:4])})",
+                    raw_sample=entry.get("sample", ""),
+                )
+    return res
+
+
+@app.get("/api/host/fim", dependencies=[Depends(require_auth)])
+async def host_fim_status():
+    persisted = storage.get_persisted_settings()
+    baseline = persisted.get("fim_baseline")
+    paths = persisted.get("fim_paths") or DEFAULT_FIM_PATHS
+    current = await asyncio.to_thread(compute_fim_hashes, paths)
+    if not isinstance(baseline, dict):
+        return {"has_baseline": False, "paths": paths, "current": current, "diff": None}
+    diff = diff_fim_hashes(baseline, current)
+    if diff.get("has_changes"):
+        for mod in diff.get("modified", []):
+            storage.record_security_alert(
+                source="host",
+                severity="high",
+                category="fim_modified",
+                subject=mod.get("path", "file"),
+                details=f"Watched file modified: {mod.get('path')}",
+                dedupe_seconds=1800,
+            )
+    return {"has_baseline": True, "paths": paths, "current": current, "diff": diff}
+
+
+@app.post("/api/host/fim/baseline", dependencies=[Depends(require_auth)])
+async def host_fim_save_baseline(body: FimBaselineIn):
+    paths = [p.strip() for p in (body.paths or DEFAULT_FIM_PATHS) if p.strip()]
+    hashes = await asyncio.to_thread(compute_fim_hashes, paths)
+    storage.set_persisted_settings({"fim_paths": paths, "fim_baseline": hashes})
+    return {"ok": True, "paths": paths, "count": len(hashes)}
+
+
+@app.get("/api/host/drift", dependencies=[Depends(require_auth)])
+async def host_drift_status():
+    persisted = storage.get_persisted_settings()
+    baseline = persisted.get("host_baseline")
+    docker_m = await asyncio.to_thread(collect_docker_overview)
+    current = await asyncio.to_thread(collect_host_baseline, docker_m.get("containers", []))
+    if not isinstance(baseline, dict):
+        return {"has_baseline": False, "current": current, "diff": None}
+    diff = diff_baselines(baseline, current)
+    if diff.get("has_drift"):
+        if diff.get("added_ports"):
+            storage.record_security_alert(
+                source="host",
+                severity="medium",
+                category="host_port_drift",
+                subject="listening_ports",
+                details=f"New listening ports since baseline: {', '.join(diff['added_ports'][:6])}",
+                dedupe_seconds=1800,
+            )
+        if diff.get("changed_authorized_keys"):
+            storage.record_security_alert(
+                source="host",
+                severity="critical",
+                category="ssh_authorized_keys_change",
+                subject="authorized_keys",
+                details=f"SSH authorized_keys modified: {', '.join(diff['changed_authorized_keys'])}",
+                dedupe_seconds=1800,
+            )
+    return {"has_baseline": True, "current": current, "diff": diff}
+
+
+@app.post("/api/host/drift/baseline", dependencies=[Depends(require_auth)])
+async def host_drift_save_baseline():
+    docker_m = await asyncio.to_thread(collect_docker_overview)
+    baseline = await asyncio.to_thread(collect_host_baseline, docker_m.get("containers", []))
+    storage.set_persisted_settings({"host_baseline": baseline})
+    return {"ok": True, "baseline": baseline}
+
+
+# --- Network Intelligence (DNS & TLS) ---
+
+@app.get("/api/network/dns", dependencies=[Depends(require_auth)])
+async def network_dns_activity(log_path: Optional[str] = None, limit: int = Query(default=500, ge=50, le=2000)):
+    return await asyncio.to_thread(collect_dns_activity, log_path, limit)
+
+
+@app.get("/api/network/tls-check", dependencies=[Depends(require_auth)])
+async def network_tls_get():
+    persisted = storage.get_persisted_settings()
+    targets = persisted.get("tls_targets") or []
+    results = await asyncio.to_thread(check_tls_targets, targets) if targets else []
+    return {"targets": targets, "results": results}
+
+
+@app.post("/api/network/tls-check", dependencies=[Depends(require_auth)])
+async def network_tls_post(body: TlsCheckIn):
+    targets = [t.strip() for t in body.targets if t.strip()][:25]
+    if body.save:
+        storage.set_persisted_settings({"tls_targets": targets})
+    results = await asyncio.to_thread(check_tls_targets, targets)
+    for r in results:
+        if r.get("status") in ("expired", "critical"):
+            storage.record_security_alert(
+                source="tls",
+                severity="high" if r.get("status") == "expired" else "medium",
+                category="tls_cert_expiry",
+                subject=f"{r.get('host')}:{r.get('port')}",
+                details=f"TLS certificate {r.get('status')} (days_remaining={r.get('days_remaining')})",
+                dedupe_seconds=3600,
+            )
+    return {"targets": targets, "results": results}
+
+
+# --- YARA Rules & Incident Bundle Export ---
+
+@app.get("/api/yara/rules", dependencies=[Depends(require_auth)])
+async def yara_list():
+    return await asyncio.to_thread(list_yara_rules)
+
+
+@app.post("/api/yara/rules", dependencies=[Depends(require_auth)])
+async def yara_save(body: YaraRuleIn):
+    res = await asyncio.to_thread(save_yara_rule, body.name, body.source)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error", "Invalid YARA rule"))
+    return res
+
+
+@app.delete("/api/yara/rules/{name}", dependencies=[Depends(require_auth)])
+async def yara_delete(name: str):
+    res = await asyncio.to_thread(delete_yara_rule, name)
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res.get("error", "Not found"))
+    return res
+
+
+@app.post("/api/yara/test", dependencies=[Depends(require_auth)])
+async def yara_test(body: YaraTestIn):
+    return await asyncio.to_thread(test_yara_rule, body.sample_text, body.source)
+
+
+@app.get("/api/threats/export/{ip}", dependencies=[Depends(require_auth)])
+async def export_incident_bundle(ip: str):
+    actor = storage.get_actor(ip)
+    events = storage.list_threat_events(ip=ip, limit=250)
+    hp_logs = storage.list_honeypot_logs(ip=ip, limit=150)
+    actor_obj = actor or {"ip": ip, "score": 0, "status": "unknown", "tags": [], "intel": {}}
+    story = build_actor_storyline(actor_obj, events, hp_logs)
+    explanation = explain_actor(actor_obj, events)
+    report = build_abuse_report(ip, storage)
+    explanation["storyline"] = story
+    zip_bytes = await asyncio.to_thread(
+        build_incident_bundle_zip, ip, actor, events, hp_logs, report, explanation
+    )
+    safe_ip = ip.replace(":", "_").replace("/", "_")
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="radar_incident_{safe_ip}.zip"'},
+    )
+
+
+# --- Digest & Multi-Host Spoke Hub ---
+
+@app.get("/api/alerts/digest", dependencies=[Depends(require_auth)])
+async def get_security_digest(hours: int = Query(default=24, ge=1, le=168)):
+    return await asyncio.to_thread(build_security_digest, storage, hours)
+
+
+@app.post("/api/alerts/digest/send", dependencies=[Depends(require_auth)])
+async def send_security_digest(hours: int = Query(default=24, ge=1, le=168)):
+    digest = await asyncio.to_thread(build_security_digest, storage, hours)
+    if not settings.webhook_url:
+        return {"ok": False, "error": "No webhook URL configured", "digest": digest}
+    res = await send_webhook_alert(
+        settings.webhook_url,
+        {
+            "source": "digest",
+            "severity": "info",
+            "category": f"{hours}h_security_digest",
+            "subject": "RADAR Digest",
+            "details": digest["summary_text"],
+        },
+    )
+    return {"ok": bool(res.get("ok")), "webhook": res, "digest": digest}
+
+
+@app.post("/api/v1/spoke/ingest", dependencies=[Depends(require_auth)])
+async def spoke_ingest(request: Request, body: SpokeIngestIn):
+    peer = request.client.host if request.client else ""
+    node = storage.upsert_spoke_node(body.model_dump(), remote_ip=peer)
+    return {"ok": True, "node": node}
+
+
+@app.get("/api/v1/spoke/nodes", dependencies=[Depends(require_auth)])
+async def spoke_nodes():
+    return {"nodes": storage.list_spoke_nodes()}
 
 
 # --- Live WebSocket Stream ---
